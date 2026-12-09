@@ -195,15 +195,12 @@ def correlate_unvme_devices(
 ) -> Tuple[Dict[str, Drive], List[str]]:
     """Correlate live ``/dev/unvmeN`` devices to pre-bind drive records.
 
-    PRIMARY path: for each ``unvme<N>`` in sysfs, read the driver-published
-    ``serial`` / ``address`` (the PCI BDF) and join to the pre-bind inventory
-    record (serial is the restart-proof key; BDF is the immediate one). Returns a mapping of
-    ``/dev/unvmeN -> Drive`` plus any warnings about devices that could not be
-    attributed. Returns an empty mapping (with a warning) when the sysfs
-    attributes are absent -- callers then fall back to the interim bootstrap.
+    PRIMARY path: join each ``unvme<N>``'s driver-published ``address`` (the PCI
+    BDF) to the inventory record with that BDF. Serials are not used: drives can
+    share one. Returns ``(/dev/unvmeN -> Drive, warnings)``; the mapping is empty
+    when the sysfs attributes are absent (callers fall back to the interim bootstrap).
     """
     by_pci = prebind_identity_by_pci(inv)
-    by_serial = {d.serial: d for d in inv.drives if d.serial}
     mapping: Dict[str, Drive] = {}
     warnings: List[str] = []
 
@@ -223,23 +220,14 @@ def correlate_unvme_devices(
             warnings.append(f"{name}: no driver-published identity attributes in sysfs")
             continue
         any_identity = True
-        drive = None
-        if ident.get("serial") in by_serial:
-            drive = by_serial[ident["serial"]]
-        elif ident.get("pci_bdf") in by_pci:
-            drive = by_pci[ident["pci_bdf"]]
+        drive = by_pci.get(ident.get("pci_bdf"))
         if drive is None:
-            warnings.append(
-                f"{name}: identity {ident} did not match any pre-bind inventory record"
-            )
+            warnings.append(f"{name}: identity {ident} did not match any pre-bind inventory record")
             continue
         mapping[dev] = drive
 
     if not any_identity:
-        warnings.append(
-            "sysfs identity attributes absent on all unvme devices; "
-            "use the interim bind-time bootstrap"
-        )
+        warnings.append("sysfs identity attributes absent on all unvme devices; use the interim bind-time bootstrap")
     return mapping, warnings
 
 

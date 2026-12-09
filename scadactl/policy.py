@@ -97,16 +97,12 @@ def _decide(
     return False, None
 
 
-def gpu_decision(
-    policy: Policy, uuid: Optional[str], pci: Optional[str]
-) -> Tuple[bool, Optional[str]]:
+def gpu_decision(policy: Policy, uuid: Optional[str], pci: Optional[str]) -> Tuple[bool, Optional[str]]:
     """Return ``(blocked, reason)`` for a GPU under the given policy."""
     return _decide(policy.gpu_block, policy.gpu_allow, uuid, pci)
 
 
-def drive_decision(
-    policy: Policy, serial: Optional[str], pci: Optional[str]
-) -> Tuple[bool, Optional[str]]:
+def drive_decision(policy: Policy, serial: Optional[str], pci: Optional[str]) -> Tuple[bool, Optional[str]]:
     """Return ``(blocked, reason)`` for a drive under the given policy."""
     return _decide(policy.drive_block, policy.drive_allow, serial, pci)
 
@@ -125,9 +121,7 @@ def upsert(entries: List[PolicyEntry], entry: PolicyEntry) -> str:
     return "added"
 
 
-def remove(
-    entries: List[PolicyEntry], primary: Optional[str], pci: Optional[str]
-) -> bool:
+def remove(entries: List[PolicyEntry], primary: Optional[str], pci: Optional[str]) -> bool:
     """Remove entries identifying the device. Returns True if any were removed."""
     before = len(entries)
     entries[:] = [e for e in entries if not e.matches(primary, pci)]

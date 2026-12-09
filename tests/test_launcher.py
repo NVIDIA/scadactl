@@ -5,17 +5,19 @@
 
 from __future__ import annotations
 
+import io
 import os
+import socket
+from pathlib import Path
 
 import pytest
 
 from scadactl.backend import launcher
+from scadactl.backend.launcher import connected_clients
 
 
 def test_domain_log_dir_normal():
-    assert launcher.domain_log_dir("cfg", "gpu0_domain") == (
-        "/var/log/scada/cfg/gpu0_domain"
-    )
+    assert launcher.domain_log_dir("cfg", "gpu0_domain") == ("/var/log/scada/cfg/gpu0_domain")
 
 
 def _contained(d):
@@ -45,9 +47,13 @@ def test_domain_log_dir_is_injective():
 
 def _launch_cmd(**kw):
     return launcher.launch_domain(
-        config="c", domain="d0", host_cuda_index="3",
-        unvme_devices=["/dev/unvme0"], resolved_server_env={},
-        dry_run=True, **kw,
+        config="c",
+        domain="d0",
+        host_cuda_index="3",
+        unvme_devices=["/dev/unvme0"],
+        resolved_server_env={},
+        dry_run=True,
+        **kw,
     ).cmd
 
 
@@ -73,9 +79,13 @@ def test_launch_forwards_profiler_socket():
 
 def test_lender_launch_uses_the_packaged_binary_and_backend_flag():
     cmd = launcher.launch_domain(
-        config="c", domain="d0", host_cuda_index="3",
-        unvme_devices=["0000:3c:00.0"], resolved_server_env={},
-        storage_backend="lender", dry_run=True,
+        config="c",
+        domain="d0",
+        host_cuda_index="3",
+        unvme_devices=["0000:3c:00.0"],
+        resolved_server_env={},
+        storage_backend="lender",
+        dry_run=True,
     ).cmd
     assert cmd[cmd.index("--storage-backend") + 1] == "lender"
     assert cmd[cmd.index("--domain-binary") + 1] == "scada-swap-domain"
@@ -90,3 +100,80 @@ def test_manage_script_requires_absolute_override(monkeypatch):
 def test_manage_script_accepts_absolute_override(monkeypatch):
     monkeypatch.setenv("SCADA_MANAGE_SCRIPT", "/opt/scada/manage-scada-domains")
     assert launcher.manage_script_path() == "/opt/scada/manage-scada-domains"
+
+
+@pytest.mark.parametrize("state,starttime,exited", [("S", "118", False), ("Z", "118", True), ("S", "119", True)])
+def test_process_exited_checks_state_and_start_time(monkeypatch, state, starttime, exited):
+    # The command name may contain spaces and ')'. Start time is stat field 22.
+    proc_stat = f"817 (scada) domain) {state} " + "0 " * 18 + starttime + " 0"
+    monkeypatch.setattr(Path, "read_text", lambda path: proc_stat)
+    launch = launcher.LaunchResult(returncode=0, pid=817, starttime="118")
+    assert launch.process_exited() is exited
+
+
+def test_launch_failure_uses_log_announced_by_manager(tmp_path, monkeypatch):
+    log_dir = tmp_path / "c" / "d0"
+    log_dir.mkdir(parents=True)
+    stale_log = log_dir / "scada-swap-domain.gpu3.stale.log"
+    stale_log.write_text("unrelated failure\n")
+    log = log_dir / "scada-swap-domain.gpu3.current.log"
+    log.write_text("failed to initialize CUDA\n")
+    monkeypatch.setattr(launcher, "LOG_ROOT", str(tmp_path))
+
+    def run(cmd, **kwargs):
+        return launcher.subprocess.CompletedProcess(
+            cmd, 1, f"[manage-scada-domains] [launch]   log file: {log}\n", "domain exited right after start"
+        )
+
+    monkeypatch.setattr(launcher.subprocess, "run", run)
+    launch = launcher.launch_domain("c", "d0", "3", ["/dev/unvme0"], {})
+
+    assert not launch.ok
+    assert launch.startup_log() == f"server log: {log}\nfailed to initialize CUDA"
+
+
+@pytest.mark.parametrize("kind", [socket.SOCK_STREAM, socket.SOCK_SEQPACKET])
+def test_connected_clients_real_socket(tmp_path, kind):
+    path = str(tmp_path / "d.sock")
+    with socket.socket(socket.AF_UNIX, kind) as server:
+        server.bind(path)
+        server.listen()
+        assert connected_clients(path) == 0
+        with socket.socket(socket.AF_UNIX, kind) as client:
+            client.connect(path)
+            with server.accept()[0]:
+                assert connected_clients(path) == 1
+        assert connected_clients(path) == 0
+
+
+def test_connected_clients_counts_only_connected_rows(monkeypatch):
+    table = (
+        "Num RefCount Protocol Flags Type St Inode Path\n"
+        "0: 2 0 00010000 0001 01 10 /tmp/my domain.sock\n"  # listener
+        "0: 3 0 00000000 0001 03 11 /tmp/my domain.sock\n"
+        "0: 3 0 00000000 0005 03 12 /tmp/my domain.sock\n"
+        "0: 3 0 00000000 0002 03 13 /tmp/my domain.sock\n"  # datagram
+        "0: 3 0 00000000 0001 02 14 /tmp/my domain.sock\n"  # not connected
+        "0: 3 0 00000000 0001 03 15 /tmp/my domain.sock.other\n"
+        "0: 3 0 00000000 0001 03 16\n"  # no path
+    )
+    monkeypatch.setattr("builtins.open", lambda *args, **kwargs: io.StringIO(table))
+    assert connected_clients("/tmp/my domain.sock") == 2
+
+
+@pytest.mark.parametrize("table", ["", "bad header\n", "Num RefCount Protocol Flags Type St Inode Path\nbad\n"])
+def test_connected_clients_malformed_table_is_unknown(monkeypatch, table):
+    monkeypatch.setattr("builtins.open", lambda *args, **kwargs: io.StringIO(table))
+    assert connected_clients("/tmp/d.sock") is None
+
+
+def test_connected_clients_unreadable_table_is_unknown(monkeypatch):
+    def deny(*args, **kwargs):
+        raise PermissionError
+
+    monkeypatch.setattr("builtins.open", deny)
+    assert connected_clients("/tmp/d.sock") is None
+
+
+def test_connected_clients_empty_path_is_unknown():
+    assert connected_clients("") is None

@@ -16,15 +16,18 @@ from __future__ import annotations
 
 import functools
 import os
+import shlex
 import stat
 import time
 from dataclasses import dataclass, field
-from typing import List, Optional, Tuple
+from typing import Callable, Collection, List, Literal, Optional, Sequence, Tuple, Union
 
 from scadactl import identity as identity_mod
 from scadactl import config as config_mod
+from scadactl import inventory as inventory_mod
 from scadactl import reconcile as reconcile_mod
 from scadactl import registry as registry_mod
+from scadactl import store as store_mod
 from scadactl.backend import binding, launcher, lender, mps
 from scadactl.models import (
     Inventory,
@@ -49,7 +52,7 @@ class ApplyResult:
         return not self.errors
 
 
-DEFAULT_DOMAIN_READY_TIMEOUT_SEC = 5.0
+DEFAULT_DOMAIN_READY_TIMEOUT_SEC = 30.0
 DEFAULT_STORAGE_LENDER_SOCKET = "/run/storage-lender/api.sock"
 
 
@@ -61,10 +64,7 @@ def _remove_managed_profiler_socket(domain: RegistryDomain) -> bool:
     per-domain managed endpoint recorded in the registry; legacy Nsight uses a
     shared endpoint and is deliberately left alone.
     """
-    if (
-        domain.profiler_endpoint_mode == PROFILER_ENDPOINT_MODE_LEGACY_NSYS
-        or not domain.profiler_socket
-    ):
+    if domain.profiler_endpoint_mode == PROFILER_ENDPOINT_MODE_LEGACY_NSYS or not domain.profiler_socket:
         return False
     try:
         if not stat.S_ISSOCK(os.lstat(domain.profiler_socket).st_mode):
@@ -79,9 +79,7 @@ def _remove_managed_profiler_socket(domain: RegistryDomain) -> bool:
 
 
 def _storage_lender_socket(domain, config: Config) -> str:
-    return domain.resolved_server_env(config.server_env).get(
-        "STORAGE_LENDER_SOCKET", DEFAULT_STORAGE_LENDER_SOCKET
-    )
+    return domain.resolved_server_env(config.server_env).get("STORAGE_LENDER_SOCKET", DEFAULT_STORAGE_LENDER_SOCKET)
 
 
 def _socket_signature(path: str):
@@ -100,15 +98,20 @@ def _domain_ready_timeout() -> float:
         return DEFAULT_DOMAIN_READY_TIMEOUT_SEC
 
 
-def _wait_for_domain_socket(path: str, prior_signature, timeout: float) -> bool:
+def _wait_for_domain_socket(
+    path: str, prior_signature, timeout: float, launch: launcher.LaunchResult
+) -> Literal["ready", "exited", "timeout"]:
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    while True:
+        if launch.process_exited():
+            return "exited"
         signature = _socket_signature(path)
         if signature is not None and signature != prior_signature:
-            return True
-        time.sleep(0.1)
-    signature = _socket_signature(path)
-    return signature is not None and signature != prior_signature
+            return "ready"
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return "timeout"
+        time.sleep(min(0.1, remaining))
 
 
 def build_registry_domains(
@@ -140,9 +143,7 @@ def build_registry_domains(
         host_cvd = str(idx) if idx is not None else ""
         gpu_uuid = (gpu.uuid if gpu else None) or dom.gpu_uuid
         gpu_pci = (gpu.pci_bus_id if gpu else None) or dom.gpu_pci_bus_id
-        socket = registry_mod.socket_for_domain(
-            gpu_alias or (gpu_pci or gpu_uuid).replace(":", "").replace(".", "")
-        )
+        socket = registry_mod.socket_for_domain(gpu_alias or (gpu_pci or gpu_uuid).replace(":", "").replace(".", ""))
         profiler_socket = (
             registry_mod.LEGACY_NSYS_PROFILER_SOCKET
             if config.profiler_endpoint_mode == PROFILER_ENDPOINT_MODE_LEGACY_NSYS
@@ -197,50 +198,333 @@ def _host_locked(fn):
     (see ``registry.host_lock``). A dry-run mutates nothing and takes no lock, so
     previews never block on -- or serialize behind -- a running apply.
     """
+
     @functools.wraps(fn)
     def _wrapped(*args, **kwargs):
         if kwargs.get("dry_run", False):
             return fn(*args, **kwargs)
         with registry_mod.host_lock():
             return fn(*args, **kwargs)
+
     return _wrapped
 
 
-@_host_locked
-def apply_config(
-    config: Config,
-    inventory: Inventory,
-    dry_run: bool = False,
-    force: bool = False,
-) -> ApplyResult:
-    """Reconcile the host to ``config`` and publish the registry."""
-    result = ApplyResult(config=config.name, dry_run=dry_run)
+def _kernel_drive_pci(domains: Sequence[RegistryDomain]) -> List[str]:
+    """Unique PCI BDFs of the domains' kernel-backend drives, in order (Lender drives stay on VFIO)."""
+    return list(
+        dict.fromkeys(
+            drv.pci_bus_id for rd in domains if rd.storage_backend == "kernel" for drv in rd.drives if drv.pci_bus_id
+        )
+    )
 
-    # 1) Validate (hard-fail rules block apply).
-    existing = registry_mod.read_registry()
-    vres = config_mod.validate_config(config, inventory=inventory, registry=existing)
+
+def _drive_owner_errors(pci: List[str], registry: Registry, exclude: Collection[Tuple[str, str]] = ()) -> List[str]:
+    """Errors for drives a registered domain uses, except the ``(config, domain)`` pairs in ``exclude``."""
+    owner = {
+        drv.pci_bus_id: d
+        for d in registry.domains
+        if (d.config, d.name) not in exclude
+        for drv in d.drives
+        if drv.pci_bus_id
+    }
+    return [
+        f"drive {p} is used by domain {owner[p].name} of config '{owner[p].config}'; "
+        f"stop it first ({reconcile_mod.stop_command(owner[p].config, [owner[p].name])})"
+        for p in pci
+        if p in owner
+    ]
+
+
+def _validate_and_gate(
+    sel: config_mod.DomainSelection,
+    inventory: Inventory,
+    existing: Registry,
+    result: ApplyResult,
+    force: bool,
+) -> bool:
+    """Validate ``sel`` and refuse its blocked devices unless ``force``; False if apply must stop."""
+    vres = config_mod.validate_config(sel, inventory=inventory, registry=existing)
     for w in vres.warnings:
         result.actions.append(f"warning: {w}")
     if not vres.ok:
         result.errors.extend(vres.errors)
-        return result
+        return False
 
-    # 1b) Device policy gate: refuse blocked devices unless forced.
-    blocked = _blocked_selections(config, inventory)
+    blocked = _blocked_selections(sel.scoped, inventory)
     if blocked and not force:
         result.errors.extend(blocked)
         result.errors.append("use --force to override device policy")
-        return result
+        return False
     for b in blocked:  # forced through: record for the audit trail
         result.actions.append(f"warning: {b} (overridden by --force)")
+    return True
 
-    # 2) Reconcile the delta. Classify each desired domain against the registry
+
+def _drive_holder_check(result: ApplyResult, pci: List[str], force: bool, include_retry_hint: bool = True) -> bool:
+    """False if a drive to release is held open (or its use is unknown), unless ``force``.
+
+    The unload script detaches a drive even while it is open. As non-root,
+    ``fuser`` cannot see other users' processes, so this only adds a note.
+    """
+    holders = binding.drive_holders(pci)
+    if os.geteuid() != 0:
+        if holders:
+            result.actions.append(
+                f"note: cannot check whether drive(s) {', '.join(holders)} are in use without root; the real run checks"
+            )
+        return True
+    ok = True
+    for p, (dev, pids) in holders.items():
+        if pids == []:
+            continue  # idle
+        if pids is None:
+            what = "may be in use (cannot determine: fuser unavailable or failed)"
+        else:
+            what = "is held by " + ", ".join(f"pid {pid} ({binding.process_name(pid)})" for pid in pids)
+        desc = f"drive {p} ({dev or 'no /dev node'}) {what}"
+        if force:
+            result.actions.append(f"warning: releasing {desc} (--force)")
+        else:
+            result.errors.append(f"{desc}; stop it first, or re-run with --force" if include_retry_hint else desc)
+            ok = False
+    return ok
+
+
+def _module_up_targets(domains: Sequence[RegistryDomain], inventory: Inventory) -> Tuple[List[str], List[str]]:
+    """``(all kernel drives of the domains, those not yet on unvme)`` -- what :func:`_module_up` binds."""
+    drive_by_pci = {d.pci_bus_id: d for d in inventory.drives if d.pci_bus_id}
+    all_pci = _kernel_drive_pci(domains)
+    return all_pci, [p for p in all_pci if getattr(drive_by_pci.get(p), "driver", None) != "unvme"]
+
+
+def _module_down_targets(
+    config_name: str, config: Optional[Config] = None, domains: Optional[Sequence[str]] = None
+) -> List[str]:
+    """The kernel drives of ``domains`` (``None``: all) in ``config``, or in the stored config without one.
+
+    Raises ``ValueError`` for a drive with no PCI address rather than leave it bound.
+    """
+    records = build_registry_domains(
+        config_mod.select_domains(config or store_mod.load(config_name), domains), inventory_mod.collect_inventory()
+    )
+    unresolved = [
+        f"domain {rd.name}: drive {drv.serial or '(no serial)'} cannot be resolved to a PCI address"
+        for rd in records
+        if rd.storage_backend == "kernel"
+        for drv in rd.drives
+        if not drv.pci_bus_id
+    ]
+    if unresolved:
+        raise ValueError("; ".join(unresolved) + " (is the drive present and visible in 'scadactl inventory'?)")
+    return _kernel_drive_pci(records)
+
+
+def _module_up(
+    result: ApplyResult, scope: str, all_pci: List[str], targets: List[str], dry_run: bool
+) -> Tuple[binding.BindResult, bool]:
+    """Bind ``targets`` to unvme: the ``apply --module-only`` step, also run by ``apply``.
+
+    ``all_pci, targets`` come from :func:`_module_up_targets`; ``scope`` names
+    the target in messages. Returns ``(bind result, ok)``.
+    """
+    for p in all_pci:
+        if p not in targets:
+            result.actions.append(f"drive {p}: already bound to unvme; skipping")
+    if not all_pci:
+        result.actions.append(f"{scope}: no kernel-backend drives selected; nothing to bind")
+        return binding.BindResult(returncode=0), True
+    if not targets:
+        result.actions.append(f"{scope}: all {len(all_pci)} drive(s) already bound to unvme; nothing to do")
+        return binding.BindResult(returncode=0), True
+
+    bres = binding.bind_drives(targets, dry_run=dry_run)
+    result.actions.append(
+        f"bind {len(targets)} drive(s) via {binding.load_script_path()} --non-interactive --print-result"
+    )
+    if dry_run:
+        return bres, True
+    for p in bres.bound_pci:
+        result.actions.append(f"drive {p}: bound to unvme ({bres.unvme_by_pci.get(p, 'node unknown')})")
+    if not bres.ok:
+        result.errors.append(f"drive binding failed: {_fail_detail(bres)}")
+        return bres, False
+    # The load script exits 0 even if a drive failed to bind: check its BOUND set.
+    missing = [p for p in targets if p not in set(bres.bound_pci)]
+    if missing:
+        result.errors.append(
+            f"drive binding incomplete: {len(targets) - len(missing)} of "
+            f"{len(targets)} drive(s) joined unvme; missing "
+            f"{', '.join(missing)} (check dmesg / drive eligibility)"
+        )
+        return bres, False
+    return bres, True
+
+
+def _module_down(
+    result: ApplyResult,
+    scope: str,
+    pci: Optional[List[str]],
+    dry_run: bool,
+    *,
+    force: bool = False,
+    running_pci: Sequence[str] = (),
+    registered: Sequence[str] = (),
+    include_retry_hint: bool = True,
+) -> Tuple[binding.BindResult, bool]:
+    """Release drives back to nvme: the ``stop --module-only`` step, also run by ``stop``.
+
+    ``pci=None`` releases the whole host and unloads the module; ``scope`` names
+    the target in messages. Held drives are refused unless ``force``;
+    ``running_pci`` are held by our own servers in a dry run, so they are not
+    checked. ``include_retry_hint=False`` (apply's rollback) leaves out the retry hints.
+    Returns ``(unbind result, ok)``.
+    """
+    whole_host = pci is None
+    if whole_host:
+        # Run the script even with no drives found: it retries the drives it recorded.
+        pci = list(dict.fromkeys([*binding.unvme_bound_pci(), *registered]))
+        if not pci and not binding.loaded_unvme_modules() and not binding.unload_script_installed():
+            # e.g. a Lender-only host, without the UNVMe runtime.
+            result.actions.append(f"{scope}: no unvme drives, modules or unload script; nothing to unbind")
+            return binding.BindResult(returncode=0), True
+    elif not pci:
+        result.actions.append(f"{scope}: no kernel-backend drives to release; nothing to unbind")
+        return binding.BindResult(returncode=0), True
+
+    if not _drive_holder_check(result, [p for p in pci if p not in running_pci], force, include_retry_hint):
+        return binding.BindResult(returncode=0), False
+    if whole_host:
+        br = binding.unbind_all(pci, dry_run=dry_run)
+        result.actions.append(f"full unbind + module unload ({len(pci)} drive(s))")
+    else:
+        br = binding.unbind_drives(pci, dry_run=dry_run)
+        result.actions.append(f"unbind {len(pci)} drive(s) via {binding.unload_script_path()}")
+    if dry_run:
+        return br, True
+    for p in br.released_pci:
+        result.actions.append(f"drive {p}: released to nvme")
+    if not br.ok:
+        what = "full unbind/module unload" if whole_host else "drive release"
+        result.errors.append(f"{what} failed: {_fail_detail(br)}")
+        return br, False
+    # The unload script ignores rmmod failures: confirm drives and modules ourselves.
+    ok = True
+    missing = [p for p in pci if p not in set(br.released_pci)]
+    if missing:
+        result.errors.append(
+            f"drive release incomplete: {len(pci) - len(missing)} of "
+            f"{len(pci)} drive(s) returned to nvme; still off nvme: "
+            f"{', '.join(missing)} (see dmesg{'; re-run the stop to retry' if include_retry_hint else ''})"
+        )
+        ok = False
+    if br.loaded_modules:
+        hint = (
+            "check for processes holding /dev/unvme*"
+            if whole_host
+            else "no unvme drives remain; retry with 'scadactl stop --module-only --all' or scada-unload-modules"
+        )
+        result.errors.append(f"module unload incomplete: {', '.join(br.loaded_modules)} still loaded ({hint})")
+        ok = False
+    return br, ok
+
+
+@_host_locked
+def apply_module_only(
+    config: Union[Config, config_mod.DomainSelection],
+    inventory: Inventory,
+    dry_run: bool = False,
+    force: bool = False,
+) -> ApplyResult:
+    """Bind the selected domains' drives to unvme and nothing else (no MPS, servers or registry)."""
+    sel = config_mod.as_selection(config)
+    config = sel.config
+    result = ApplyResult(config=config.name, dry_run=dry_run)
+    existing = registry_mod.read_registry()
+    if not _validate_and_gate(sel, inventory, existing, result, force):
+        return result
+    all_pci, targets = _module_up_targets(build_registry_domains(sel.scoped, inventory), inventory)
+    conflicts = _drive_owner_errors(all_pci, existing, {(config.name, d.name) for d in sel.scoped.domains})
+    if conflicts:
+        result.errors.extend(conflicts)
+        result.errors.append("nothing bound")
+        return result
+
+    _module_up(result, f"config {config.name}", all_pci, targets, dry_run)
+    return result
+
+
+@_host_locked
+def stop_module_only(
+    config_name: Optional[str],
+    dry_run: bool = False,
+    force: bool = False,
+    config: Optional[Config] = None,
+    domains: Optional[Sequence[str]] = None,
+) -> ApplyResult:
+    """Release drives back to nvme and nothing else; refused while a target domain is registered.
+
+    ``config_name=None`` releases every drive on the host. Otherwise it releases the
+    drives of ``domains`` (see :func:`_stop_selection`), from ``config`` or the stored config.
+    """
+    result = ApplyResult(config=config_name or "(all)", dry_run=dry_run)
+    existing = registry_mod.read_registry()
+    domains = _stop_selection(config_name, domains, config, existing)
+    owned = [
+        d
+        for d in existing.domains
+        if (config_name is None or d.config == config_name) and (domains is None or d.name in domains)
+    ]
+    if owned:
+        for d in owned:
+            state = "running" if reconcile_mod._domain_alive(d) else "registered"
+            result.errors.append(f"domain {d.name}: still {state}; use 'scadactl stop' instead of --module-only")
+        result.errors.append("nothing unbound")
+        return result
+    if config_name is None:
+        _module_down(result, "host", None, dry_run, force=force)
+        return result
+
+    try:
+        pci = _module_down_targets(config_name, config, domains)
+    except Exception as exc:  # noqa: BLE001 - report, don't guess drives
+        result.errors.append(f"cannot determine drives of config '{config_name}': {exc}")
+        return result
+    # Refuse a drive any registered domain uses, even one of this config: an edited
+    # file may give a running domain's drive to a selected one.
+    conflicts = _drive_owner_errors(pci, existing)
+    if conflicts:
+        result.errors.extend(conflicts)
+        result.errors.append("nothing unbound")
+        return result
+    _module_down(result, f"config {config_name}", pci, dry_run, force=force)
+    return result
+
+
+@_host_locked
+def apply_config(
+    config: Union[Config, config_mod.DomainSelection],
+    inventory: Inventory,
+    dry_run: bool = False,
+    force: bool = False,
+    on_startup_error: Optional[Callable[[str], None]] = None,
+) -> ApplyResult:
+    """Reconcile the host to ``config`` (or only a selection's domains) and publish the registry."""
+    sel = config_mod.as_selection(config)
+    config = sel.config
+    result = ApplyResult(config=config.name, dry_run=dry_run)
+
+    # 1) Validate and gate on device policy (shared with --module-only).
+    existing = registry_mod.read_registry()
+    if not _validate_and_gate(sel, inventory, existing, result, force):
+        return result
+
+    # 2) Reconcile the delta. Classify each selected domain against the registry
     # (the source of truth for what is managed) and inventory (actual host state).
     # A conflict with another active config, or an in-place change to this active
     # config, blocks the apply before any mutation; an unchanged re-apply is a
     # no-op.
     desired = build_registry_domains(config, inventory)
-    plan = reconcile_mod.plan_reconciliation(config, inventory, existing, desired)
+    plan = reconcile_mod.plan_reconciliation(sel, inventory, existing, desired)
     if not plan.ok:
         # Conflict with another active config, or an in-place change to this
         # active config -- refuse before touching anything.
@@ -249,123 +533,78 @@ def apply_config(
     for dp in plan.domains:
         for reason in dp.reasons:
             result.actions.append(f"plan: {dp.name}: {reason}")
-    if plan.reclaim_pci():
-        # Loud, up-front: we are taking over resources currently set up on the
-        # host in an unmanaged way (dry-run must show this before it happens).
-        result.actions.append(
-            "WARNING: reclaiming unmanaged resources currently set up on the host "
-            f"-- drive(s) {', '.join(plan.reclaim_pci())} will be torn down and rebuilt"
-        )
     if config.mps_enabled and not dry_run:
         error = mps.compatibility_error(config.mps_multiuser)
         if error:
             result.errors.append(error)
             return result
     if not plan.actionable():
-        result.actions.append(
-            f"config {config.name} already reconciled; {len(plan.domains)} "
-            f"domain(s) running, nothing to do"
-        )
+        if sel.partial:
+            names = ", ".join(dp.name for dp in plan.domains)
+            result.actions.append(f"domain(s) {names} of config {config.name} already running; nothing to do")
+        else:
+            result.actions.append(
+                f"config {config.name} already reconciled; {len(plan.domains)} domain(s) running, nothing to do"
+            )
         result.registry = existing
         return result
 
     actionable = {dp.name for dp in plan.actionable()}
-    bind_pci = plan.bind_pci()
-    reclaim_pci = plan.reclaim_pci()
 
     lender_sockets = {
         _storage_lender_socket(dom, config)
         for dom in config.domains
         if dom.name in actionable and dom.storage_backend == "lender"
     }
-    unavailable_lender_sockets = sorted(
-        sock for sock in lender_sockets if not lender.is_unix_socket(sock)
-    )
+    unavailable_lender_sockets = sorted(sock for sock in lender_sockets if not lender.is_unix_socket(sock))
     if unavailable_lender_sockets:
         detail = ", ".join(unavailable_lender_sockets)
         if dry_run:
             result.actions.append(
-                "preflight: Storage Lender endpoint(s) unavailable or not Unix sockets "
-                "(would fail apply): " + detail
+                "preflight: Storage Lender endpoint(s) unavailable or not Unix sockets (would fail apply): " + detail
             )
         else:
             result.errors.append(
-                "Storage Lender endpoint unavailable or not a Unix socket: " + detail +
-                "; start storage-lender-server or set STORAGE_LENDER_SOCKET"
+                "Storage Lender endpoint unavailable or not a Unix socket: "
+                + detail
+                + "; start storage-lender-server or set STORAGE_LENDER_SOCKET"
             )
             return result
 
     # Track this invocation's side effects so a failure can be rolled back.
-    launched: List[Tuple[str, str, str]] = []   # (config, domain, backend) (re)built OK here
-    release_pci: List[str] = []            # drives THIS apply bound
-    started_mps = False                    # True only if THIS apply started MPS
+    launched: List[RegistryDomain] = []  # domains (re)built OK here
+    release_pci: List[str] = []  # drives THIS apply bound
+    started_mps = False  # True only if THIS apply started MPS
 
-    # 3) Free unmanaged orphan drives so they can be rebound cleanly. This runs
-    # before we bind or launch anything, so a failure here has nothing of ours to
-    # roll back -- report and stop.
-    if reclaim_pci:
-        rres = binding.unbind_drives(reclaim_pci, dry_run=dry_run)
-        result.actions.append(
-            f"reclaim {len(reclaim_pci)} unmanaged drive(s) via "
-            f"{binding.unload_script_path()}"
-        )
-        if not dry_run and not rres.ok:
-            result.errors.append(
-                f"reclaim of unmanaged drive(s) failed: {_fail_detail(rres)}"
-            )
-            return result
-
-    # 4) Bind the drives this apply needs (only those not already correctly bound).
+    # 3) Bind the drives of the domains that need work (the `apply --module-only` step).
     unvme_by_pci: dict = {}
-    if bind_pci:
-        bind_res = binding.bind_drives(bind_pci, dry_run=dry_run)
-        result.actions.append(
-            f"bind {len(bind_pci)} drive(s) via {binding.load_script_path()} "
-            f"--non-interactive --print-result"
-        )
-        if not dry_run:
-            # Roll back ONLY the drives the load script authoritatively confirmed
-            # it bound (its BOUND lines) -- never the full requested set. A drive
-            # the script refused for safety (mount/RAID/LVM/swap) is still on nvme;
-            # unbinding it on rollback would detach a live device (e.g. the mounted
-            # filesystem that caused the rejection), so the old fallback to the whole
-            # requested set was unsafe. If the script confirmed nothing, we release
-            # nothing: a stale unvme bind is recoverable via stop/manual unload,
-            # whereas detaching a mounted drive is not.
-            release_pci = list(bind_res.bound_pci)
-        if not dry_run and not bind_res.ok:
-            result.errors.append(f"drive binding failed: {_fail_detail(bind_res)}")
-            return _fail_with_rollback(
-                result, existing, config, launched, release_pci, started_mps=started_mps
-            )
-        # The load script suppresses per-drive bind errors (`|| true`) and exits 0
-        # even if some drives never joined unvme, so a zero exit is not proof of a
-        # complete bind. Its authoritative BOUND set must therefore cover every
-        # requested drive; if any is missing -- INCLUDING the all-failed case where
-        # nothing bound -- refuse rather than launch a silently under-provisioned
-        # domain (the launcher accepts any non-empty drive count, so a short bind
-        # would not be caught there). The script restores any un-bound drive to
-        # nvme, so the missing ones are already off unvme and need no rollback.
-        if not dry_run and bind_pci:
-            missing = [p for p in bind_pci if p not in set(bind_res.bound_pci)]
-            if missing:
-                result.errors.append(
-                    f"drive binding incomplete: {len(bind_pci) - len(missing)} of "
-                    f"{len(bind_pci)} drive(s) joined unvme; missing "
-                    f"{', '.join(missing)} (check dmesg / drive eligibility)"
-                )
-                return _fail_with_rollback(
-                    result, existing, config, launched, release_pci, started_mps=started_mps
-                )
-        if not dry_run:
-            unvme_by_pci = bind_res.unvme_by_pci or {}
+    all_pci, targets = _module_up_targets([rd for rd in desired if rd.name in actionable], inventory)
+    bind_res, bind_ok = _module_up(result, f"config {config.name}", all_pci, targets, dry_run)
     if not dry_run:
-        # Self-heal domains reuse a drive that is already bound; recover its
-        # /dev/unvmeN from the driver's sysfs identity. Freshly-bound drives from
-        # the load script's authoritative mapping take precedence.
-        unvme_by_pci = {**_recover_unvme_mapping(inventory), **unvme_by_pci}
+        # Only what the load script confirmed (BOUND): a drive it refused for
+        # safety (e.g. mounted) is still on nvme and must not be unbound.
+        release_pci = list(bind_res.bound_pci)
+    if not bind_ok:
+        return _fail_with_rollback(result, config, launched, release_pci, started_mps=started_mps)
+    if not dry_run:
+        # Already-bound drives (self-heal, adopted) get their node from sysfs.
+        unvme_by_pci = {**_recover_unvme_mapping(inventory), **(bind_res.unvme_by_pci or {})}
+    reg_domains = build_registry_domains(config, inventory, unvme_by_pci)
+    # A drive with no node would be left out of its launch (a dry run binds nothing).
+    unmapped = [
+        drv.pci_bus_id or drv.serial
+        for rd in reg_domains
+        if rd.name in actionable and rd.storage_backend == "kernel"
+        for drv in rd.drives
+        if not drv.unvme_device
+    ]
+    if unmapped and not dry_run:
+        result.errors.append(
+            f"cannot find the /dev/unvme node of drive(s) {', '.join(unmapped)} (see 'scadactl doctor')"
+        )
+        return _fail_with_rollback(result, config, launched, release_pci, started_mps=started_mps)
 
-    # 5) Start MPS if requested. Record whether we actually brought it up (it was
+    # 4) Start MPS if requested. Record whether we actually brought it up (it was
     # not already running) so rollback stops only a daemon THIS apply started.
     if config.mps_enabled:
         mps_was_running = mps.is_running()
@@ -373,24 +612,19 @@ def apply_config(
         result.actions.append(f"ensure MPS via {' '.join(mps.start_command(config.mps_multiuser))}")
         if not dry_run and not mres.ok:
             result.errors.append(f"MPS start failed: {_fail_detail(mres)}")
-            return _fail_with_rollback(
-                result, existing, config, launched, release_pci, started_mps=started_mps
-            )
+            return _fail_with_rollback(result, config, launched, release_pci, started_mps=started_mps)
         if not dry_run and mres.ok and not mps_was_running:
             started_mps = True
 
-    # 6) (Re)launch only the domains that need it; leave running ones untouched.
-    # The published registry merges each no-op domain's existing record with the
-    # freshly (re)built records, so a partial reconcile never drops a live domain.
-    reg_domains = build_registry_domains(config, inventory, unvme_by_pci)
+    # 5) (Re)launch only the domains that need it. The others keep their registry
+    # record, if any, so a partial reconcile never drops a live domain.
     recorded = {d.name: d for d in existing.domains if d.config == config.name}
     publish_domains: List[RegistryDomain] = []
-    rebuilt: List[RegistryDomain] = []
     for dom, rd in zip(config.domains, reg_domains):
         if dom.name not in actionable:
-            publish_domains.append(recorded.get(dom.name, rd))  # keep it untouched
+            if dom.name in recorded:
+                publish_domains.append(recorded[dom.name])  # keep it untouched
             continue
-        rebuilt.append(rd)
         prior_socket_signature = _socket_signature(rd.socket)
         if rd.storage_backend == "kernel":
             storage_devices = [d.unvme_device for d in rd.drives if d.unvme_device]
@@ -419,35 +653,36 @@ def apply_config(
             f"config '{lres.config_line}', log-dir {lres.log_dir})"
         )
         if not dry_run:
-            rd.healthy = lres.ok
-            rd.pid = lres.pid
-        if not dry_run and not lres.ok:
-            result.errors.append(
-                f"domain {dom.name} launch failed: {_fail_detail(lres)}"
-            )
-            return _fail_with_rollback(
-                result, existing, config, launched, release_pci,
-                reg_domains=rebuilt, started_mps=started_mps,
-            )
-        ready_timeout = _domain_ready_timeout()
-        if not dry_run and not _wait_for_domain_socket(
-            rd.socket, prior_socket_signature, ready_timeout
-        ):
-            result.errors.append(
-                f"domain {dom.name} did not become ready within {ready_timeout:g}s: "
-                f"expected socket {rd.socket}; verify the selected "
-                f"{rd.storage_backend} backend and server package"
-            )
-            launched.append((config.name, dom.name, rd.storage_backend))
-            return _fail_with_rollback(
-                result, existing, config, launched, release_pci,
-                reg_domains=rebuilt, started_mps=started_mps,
-            )
-        if not dry_run and lres.ok:
-            launched.append((config.name, dom.name, rd.storage_backend))
+            if not lres.ok:
+                error = f"domain {dom.name} launch failed: {_fail_detail(lres)}\n{lres.startup_log()}"
+            else:
+                rd.pid = lres.pid
+                ready_timeout = _domain_ready_timeout()
+                status = _wait_for_domain_socket(rd.socket, prior_socket_signature, ready_timeout, lres)
+                if status == "exited":
+                    error = f"domain {dom.name} server exited before becoming ready\n{lres.startup_log()}"
+                    _remove_managed_profiler_socket(rd)
+                else:
+                    rd.healthy = status == "ready"
+                    launched.append(rd)
+                    error = None
+                    if status == "timeout":
+                        error = (
+                            f"domain {dom.name} did not become ready within {ready_timeout:g}s: "
+                            f"expected socket {rd.socket}; verify the selected "
+                            f"{rd.storage_backend} backend and server package"
+                        )
+            if error is not None:
+                result.errors.append(error)
+                if on_startup_error is not None:
+                    try:
+                        on_startup_error(error)
+                    except Exception:  # noqa: BLE001 - reporting must never prevent rollback
+                        pass
+                return _fail_with_rollback(result, config, launched, release_pci, started_mps=started_mps)
         publish_domains.append(rd)
 
-    # 7) Publish the registry (reconcile this config's entries). The real write
+    # 6) Publish the registry (reconcile this config's entries). The real write
     # does read + reconcile + write in one locked critical section (see
     # registry.update_registry) so a concurrent apply/stop cannot drop our
     # domains -- or have theirs dropped by us -- via a stale snapshot.
@@ -464,9 +699,7 @@ def apply_config(
     try:
         if dry_run:
             result.registry = _publish(existing)
-            result.actions.append(
-                f"publish {registry_mod.registry_path()} (skipped: dry-run)"
-            )
+            result.actions.append(f"publish {registry_mod.registry_path()} (skipped: dry-run)")
         else:
             result.registry = registry_mod.update_registry(_publish)
             result.actions.append(f"published {registry_mod.registry_path()}")
@@ -479,10 +712,7 @@ def apply_config(
         result.errors.append(str(exc))
         if dry_run:
             return result
-        return _fail_with_rollback(
-            result, existing, config, launched, release_pci,
-            reg_domains=rebuilt, started_mps=started_mps,
-        )
+        return _fail_with_rollback(result, config, launched, release_pci, started_mps=started_mps)
     return result
 
 
@@ -494,10 +724,16 @@ def _blocked_selections(config: Config, inventory: Inventory) -> List[str]:
     ]
 
 
-def planned_commands(config: Config, inventory: Optional[Inventory]) -> List[str]:
-    """The literal backend commands a real apply would run, for ``--dry-run
-    --commands``. Drives are shown by PCI (their ``/dev/unvmeN`` paths are only
-    known after binding), matching what apply passes pre-correlation.
+def planned_commands(
+    config: Union[Config, config_mod.DomainSelection],
+    inventory: Optional[Inventory],
+    module_only: bool = False,
+) -> List[str]:
+    """The backend commands apply would run for ``config`` or a selection, for ``--dry-run --commands``.
+
+    Drives appear by PCI address, as apply passes them before binding gives them
+    ``/dev/unvmeN`` paths; drives already on unvme are skipped. ``module_only``
+    stops after the bind.
 
     The per-domain config is shown inline as ``--config <(echo '…')`` to convey
     its contents; apply writes that line to a temp file rather than running this
@@ -506,26 +742,22 @@ def planned_commands(config: Config, inventory: Optional[Inventory]) -> List[str
     # A None inventory (best-effort load failed) still yields a usable preview:
     # identity resolution just returns nothing and drives are shown by PCI.
     inventory = inventory or Inventory()
+    config = config_mod.as_selection(config).scoped
     cmds: List[str] = []
-    all_pci = [
-        dr.pci_bus_id for dom in config.domains if dom.storage_backend == "kernel"
-        for dr in dom.drives
-    ]
-    if all_pci:
-        cmds.append(
-            f"{binding.load_script_path()} --non-interactive " + " ".join(all_pci)
-        )
+    reg_domains = build_registry_domains(config, inventory)
+    _, targets = _module_up_targets(reg_domains, inventory)
+    if targets:
+        cmds.append(binding.bind_drives(targets, dry_run=True).stdout)
+    if module_only:
+        return cmds
     if config.mps_enabled:
         cmds.append(
             f"CUDA_MPS_PIPE_DIRECTORY={mps.pipe_directory()} "
             f"CUDA_MPS_LOG_DIRECTORY={mps.log_directory()} {' '.join(mps.start_command(config.mps_multiuser))}"
         )
-    reg_domains = build_registry_domains(config, inventory)
     for dom, rd in zip(config.domains, reg_domains):
         log_dir = launcher.domain_log_dir(config.name, dom.name)
-        config_line = launcher.build_config_line(
-            rd.host_cuda_visible_devices, [d.pci_bus_id for d in rd.drives]
-        )
+        config_line = launcher.build_config_line(rd.host_cuda_visible_devices, [d.pci_bus_id for d in rd.drives])
         env = dict(rd.server_env)
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
         env_str = " ".join(f"{k}={v}" for k, v in env.items())
@@ -568,71 +800,48 @@ def _recover_unvme_mapping(inventory: Inventory) -> dict:
 
 
 def _rollback_side_effects(
-    launched: List[Tuple[str, str, str]],
+    launched: List[RegistryDomain],
     release_pci: List[str],
     started_mps: bool = False,
-) -> Tuple[List[str], List[str]]:
-    """Best-effort teardown of one apply's side effects, in reverse order.
+) -> Tuple[List[str], List[RegistryDomain]]:
+    """Best-effort undo of one apply, in reverse: stop the domains it launched,
+    then MPS if it started it, then release only the drives it bound.
 
-    Undoes setup (bind -> MPS -> launch) in reverse: stop the domains this
-    invocation launched, then stop the host-global MPS daemon **iff this apply
-    started it** (it was not already running -- the same "undo only what we did"
-    rule as ``release_pci``; a daemon another config relies on is left alone),
-    then release only the drives it newly bound.
-
-    Teardown **halts** if any domain fails to stop: a still-running server holds
-    its ``/dev/unvmeN`` open and may be using MPS, so unbinding its drives or
-    quitting the daemon underneath it risks wedging the device or corrupting live
-    I/O. In that case the remaining resources are deliberately left in place and
-    reported, so ``stop``/``doctor`` (or an operator) can finish the cleanup once
-    the process is gone.
-
-    Returns ``(errors, still_running)`` -- the teardown-failure messages (empty
-    when the rollback was clean) and the names of the domains this invocation
-    launched but could NOT stop (so the caller records exactly those, and not the
-    ones it did successfully stop).
+    Halts if a domain fails to stop, leaving MPS and the drives for ``stop``. A
+    drive it cannot release is reported with the unload command. Returns
+    ``(errors, still_running)``.
     """
-    errors: List[str] = []
-    stop_failed: List[str] = []
-    for cfg, dom, storage_backend in reversed(launched):
-        if storage_backend == "lender":
-            lr = launcher.stop_domain(cfg, dom, storage_backend, dry_run=False)
-        else:
-            lr = launcher.stop_domain(cfg, dom, dry_run=False)
-        if not lr.ok:
-            errors.append(f"rollback: could not stop domain {dom}: {_fail_detail(lr)}")
-            stop_failed.append(dom)
-    if stop_failed:
-        # Leave MPS and the drive bindings alone -- see the docstring. The caller
-        # (_fail_with_rollback) sees a non-empty error list and persists a residual
-        # registry record so the still-running domains stay tracked.
-        errors.append(
-            f"rollback halted: {len(stop_failed)} domain(s) still running "
-            f"({', '.join(stop_failed)}); left MPS and drive bindings intact rather "
+    scratch = ApplyResult(config="rollback")  # keeps rollback errors apart from the apply's own
+    still_running = [rd for rd in reversed(launched) if not _stop_domain(scratch, rd, dry_run=False)]
+    if still_running:
+        # Leave MPS and the drives alone; the caller records the still-running domains.
+        return [f"rollback: {e}" for e in scratch.errors] + [
+            f"rollback halted: {len(still_running)} domain(s) still running "
+            f"({', '.join(rd.name for rd in still_running)}); left MPS and drive bindings intact rather "
             f"than releasing resources still in use -- resolve those processes, then "
             f"re-run 'scadactl stop' to finish the teardown"
-        )
-        return errors, stop_failed
+        ], still_running
     if started_mps:
         mr = mps.stop(dry_run=False)
         if not mr.ok:
-            errors.append(f"rollback: could not stop MPS: {_fail_detail(mr)}")
+            scratch.errors.append(f"could not stop MPS: {_fail_detail(mr)}")
     if release_pci:
-        br = binding.unbind_drives(release_pci, dry_run=False)
-        if not br.ok:
-            errors.append(
-                f"rollback: could not release {len(release_pci)} drive(s): {_fail_detail(br)}"
+        # The `stop --module-only` step, without stop's retry hints.
+        br, _ = _module_down(scratch, "rollback", release_pci, dry_run=False, include_retry_hint=False)
+        left = [p for p in release_pci if p not in br.released_pci]
+        if left:
+            scratch.errors.append(
+                f"drive(s) {', '.join(left)} not released; once nothing holds them, "
+                f"run '{shlex.join([binding.unload_script_path(), *left])}'"
             )
-    return errors, stop_failed
+    return [f"rollback: {e}" for e in scratch.errors], still_running
 
 
 def _fail_with_rollback(
     result: ApplyResult,
-    existing: Registry,
     config: Config,
-    launched: List[Tuple[str, str, str]],
+    launched: List[RegistryDomain],
     release_pci: List[str],
-    reg_domains: Optional[List[RegistryDomain]] = None,
     started_mps: bool = False,
 ) -> ApplyResult:
     """Handle a post-mutation apply failure via rollback.
@@ -644,22 +853,18 @@ def _fail_with_rollback(
     running so ``stop``/``doctor`` can finish the cleanup, and tell the operator
     how to rectify. Returns ``result``.
     """
-    teardown_errors, still_running = _rollback_side_effects(
-        launched, release_pci, started_mps=started_mps
-    )
+    teardown_errors, still_running = _rollback_side_effects(launched, release_pci, started_mps=started_mps)
     if not teardown_errors:
-        result.actions.append(
-            "rolled back all changes from this apply (host left unchanged)"
-        )
+        result.actions.append("rolled back all changes from this apply (host left unchanged)")
         return result
 
     # Rollback incomplete: report it and persist what is (believed to be) still
     # running so it is not orphaned/invisible. Record ONLY the domains we could
     # not stop -- the ones we did stop are gone and must not be re-recorded.
     result.errors.extend(teardown_errors)
-    launched_names = {name for _cfg, name, _backend in launched}
-    residual = [rd for rd in (reg_domains or []) if rd.name in set(still_running)]
-    if residual:
+    launched_names = {rd.name for rd in launched}
+    if still_running:
+
         def _publish_residual(cur):
             # reconcile_add_config REPLACES this config's entries wholesale, so the
             # residual list must also carry the config's domains this apply never
@@ -668,14 +873,11 @@ def _fail_with_rollback(
             # running server that 'stop --config' can then no longer find. Groups
             # come from the config for the same reason -- passing {} would wipe the
             # group map that client selection depends on.
-            untouched = [
-                d for d in cur.domains
-                if d.config == config.name and d.name not in launched_names
-            ]
+            untouched = [d for d in cur.domains if d.config == config.name and d.name not in launched_names]
             return registry_mod.reconcile_add_config(
                 cur,
                 config.name,
-                untouched + residual,
+                untouched + still_running,
                 domain_groups=config.domain_groups,
                 mps_enabled=config.mps_enabled,
                 mps_multiuser=config.mps_multiuser,
@@ -683,111 +885,168 @@ def _fail_with_rollback(
 
         try:
             result.registry = registry_mod.update_registry(_publish_residual)
+            # Name only these: the config's other domains were running before this apply.
             result.actions.append(
-                f"rollback incomplete: recorded {len(residual)} still-running "
+                f"rollback incomplete: recorded {len(still_running)} still-running "
                 f"domain(s) in {registry_mod.registry_path()}; run "
-                f"'scadactl stop --config {config.name}' to retry cleanup or re-run apply"
+                f"'{reconcile_mod.stop_command(config.name, [rd.name for rd in still_running])}' "
+                f"to retry cleanup or re-run apply"
             )
         except Exception as exc:  # noqa: BLE001 - best-effort persistence
             result.errors.append(f"could not persist residual registry: {exc}")
     else:
         result.actions.append(
-            "rollback incomplete and no launched domains to record; resolve "
-            "manually (e.g. 'scadactl stop --all' or 'scada-unload-modules')"
+            "rollback incomplete and no launched domains to record; resolve the rollback errors above"
         )
     return result
 
 
-@_host_locked
-def stop_config(config_name: str, dry_run: bool = False) -> ApplyResult:
-    """Stop one config's domains and release only its drives.
+def _stop_domain(result: ApplyResult, d: RegistryDomain, dry_run: bool) -> bool:
+    """Stop one registered domain's server and remove its profiler socket; False if the stop failed.
 
-    A domain is dropped from the registry only once it is *fully* torn down
-    (its process stopped AND its drives released). A domain whose stop or drive
-    release fails stays tracked and the failure is reported (non-zero exit), so
-    ``stop`` never silently loses a still-running process; re-running retries it.
+    A server already gone is not stopped again, so a rerun completes a partial teardown.
+    """
+    if dry_run or not d.pid or reconcile_mod._domain_alive(d):
+        if d.storage_backend == "lender":
+            lr = launcher.stop_domain(d.config, d.name, d.storage_backend, dry_run=dry_run)
+        else:
+            lr = launcher.stop_domain(d.config, d.name, dry_run=dry_run)
+        if not dry_run and not lr.ok:
+            result.errors.append(f"domain {d.name} (config {d.config}): stop failed: {_fail_detail(lr)}")
+            return False
+    if not dry_run and _remove_managed_profiler_socket(d):
+        result.actions.append(f"removed stale profiler socket for {d.name}")
+    return True
+
+
+def _stop_selection(
+    config_name: Optional[str],
+    names: Optional[Sequence[str]],
+    config: Optional[Config],
+    registry: Registry,
+) -> Optional[List[str]]:
+    """The domains of ``config_name`` that ``names`` (``--domains``) select; None selects all.
+
+    A name must be running in ``registry`` (read under the host lock) or be a domain
+    of ``config`` (the stored config or ``-f FILE``); stop skips one that is not
+    running. If neither knows any domain, the names pass through and stop reports
+    the config as not active.
+
+    Raises ``ValueError`` for an empty list or an unknown name.
+    """
+    config_mod.check_domain_names(names)
+    if names is None:
+        return None
+    running = [d.name for d in registry.domains if d.config == config_name]
+    known = [*running, *(d.name for d in config.domains)] if config is not None else running
+    if not known:
+        return list(dict.fromkeys(names))
+    entry = next((c for c in registry.configs if c.name == config_name), None)
+    groups = {**(config.domain_groups if config is not None else {}), **(entry.domain_groups if entry else {})}
+    return config_mod.resolve_domains(config_name, names, known, groups)  # groups only for the hint
+
+
+def _busy_domain_errors(domains: List[RegistryDomain]) -> List[str]:
+    """Errors for domains with clients connected, or whose clients can't be counted."""
+    errors: List[str] = []
+    for d in domains:
+        if d.pid and not reconcile_mod._domain_alive(d):
+            continue  # nothing running, so no clients to disturb
+        n = launcher.connected_clients(d.socket)
+        if n is None:
+            errors.append(f"domain {d.name}: cannot determine connected clients from /proc/net/unix")
+        elif n:
+            errors.append(f"domain {d.name}: {n} client(s) connected to {d.socket}")
+    if errors:
+        errors.append("nothing stopped; disconnect the clients, or re-run with --force")
+    return errors
+
+
+@_host_locked
+def stop_config(
+    config_name: str,
+    dry_run: bool = False,
+    force: bool = False,
+    domains: Optional[Sequence[str]] = None,
+    config: Optional[Config] = None,
+) -> ApplyResult:
+    """Stop one config's servers, then MPS, then release its drives (the ``stop --module-only`` step).
+
+    ``domains`` (see :func:`_stop_selection`) limits the stop to those domains and
+    skips any that is not running. A domain leaves the registry only once its server
+    is stopped and its drives are released; otherwise it stays tracked so a rerun
+    retries it.
     """
     result = ApplyResult(config=config_name, dry_run=dry_run)
     existing = registry_mod.read_registry()
-    owned = [d for d in existing.domains if d.config == config_name]
-    if not owned:
+    domains = _stop_selection(config_name, domains, config, existing)
+    registered = [d for d in existing.domains if d.config == config_name]
+    if not registered:
         result.actions.append(f"config {config_name} not active; nothing to stop")
         result.registry = existing
         return result
+    registered_names = {d.name for d in registered}
+    idle = [n for n in domains or [] if n not in registered_names]
+    if idle:
+        result.actions.append(f"domain(s) {', '.join(idle)} of config {config_name} not running; skipping")
+    owned = [d for d in registered if domains is None or d.name in domains]
+    if not owned:
+        result.registry = existing
+        return result
+
+    def rerun(tracked: Sequence[str]) -> str:
+        # Name only tracked domains: without a stored config, stop refuses one that is not running.
+        return reconcile_mod.stop_command(config_name, tracked if domains is not None else None)
+
+    if not force:
+        busy = _busy_domain_errors(owned)
+        if busy:
+            result.errors.extend(busy)
+            result.registry = existing
+            return result
 
     # Read the stopped config's MPS flag before we mutate the registry, so we can
     # tear down the host-global MPS daemon if this was the last config using it.
     stopped_mps = any(c.mps_enabled for c in existing.configs if c.name == config_name)
 
-    removed: List[Tuple[str, str]] = []  # (config, domain) fully torn down
-    for d in owned:
-        # A domain whose recorded process is already gone needs no stop. This
-        # keeps stop idempotent so a rerun -- e.g. after a prior MPS-teardown
-        # failure, where the domains were already stopped -- can complete the
-        # teardown and retry MPS cleanup, rather than failing on the now-absent
-        # pidfile (stop_domain is not idempotent for an already-stopped domain).
-        already_dead = (
-            not dry_run and bool(d.pid) and not reconcile_mod._domain_alive(d)
-        )
-        if not already_dead:
-            if d.storage_backend == "lender":
-                lr = launcher.stop_domain(
-                    config_name, d.name, d.storage_backend, dry_run=dry_run
-                )
-            else:
-                lr = launcher.stop_domain(config_name, d.name, dry_run=dry_run)
-            if not dry_run and not lr.ok:
-                result.errors.append(f"domain {d.name}: stop failed: {_fail_detail(lr)}")
-                continue
-        # Lender consumes already-VFIO-bound BDFs and must retain their binding.
-        pci = [drv.pci_bus_id for drv in d.drives if drv.pci_bus_id]
-        if d.storage_backend == "kernel" and pci:
-            br = binding.unbind_drives(pci, dry_run=dry_run)
-            if not dry_run and not br.ok:
-                result.errors.append(
-                    f"domain {d.name}: drive release failed: {_fail_detail(br)}"
-                )
-                continue
-        if not dry_run and _remove_managed_profiler_socket(d):
-            result.actions.append(f"removed stale profiler socket for {d.name}")
-        removed.append((config_name, d.name))
+    # 1) Stop the servers.
+    stopped = [d for d in owned if _stop_domain(result, d, dry_run)]
 
-    result.actions.append(
-        f"stopped {len(removed)} of {len(owned)} domain(s) for config {config_name}"
-    )
-    if len(removed) < len(owned):
-        result.actions.append(
-            f"{len(owned) - len(removed)} domain(s) still tracked (teardown "
-            f"incomplete); re-run 'scadactl stop --config {config_name}' after "
-            f"resolving the errors above"
-        )
-
-    # Tear down the host-global MPS daemon BEFORE dropping this config from the
-    # registry, when THIS config needed it, its teardown is complete, and no OTHER
-    # active config still relies on it. Doing MPS first means a failed teardown can
-    # keep the owning config tracked for a retry -- otherwise the daemon leaks and a
-    # rerun (or `stop --all`) sees no MPS-enabled config and never stops it.
-    complete = len(removed) == len(owned)
-    remaining_mps = any(
-        c.mps_enabled for c in existing.configs if c.name != config_name
-    )
+    # 2) Stop MPS once all of this config's servers are down, if it needed MPS and
+    # no other active config does. A failed MPS stop keeps the config tracked for
+    # a retry.
+    remaining_mps = any(c.mps_enabled for c in existing.configs if c.name != config_name)
     mps_ok = True
-    if stopped_mps and complete and not remaining_mps:
+    if stopped_mps and len(stopped) == len(registered) and not remaining_mps:
         mr = mps.stop(dry_run=dry_run)
         if not dry_run and not mr.ok:
             result.errors.append(f"MPS stop failed: {_fail_detail(mr)}")
             result.actions.append(
-                f"registry retained (MPS stop failed); re-run "
-                f"'scadactl stop --config {config_name}' to retry MPS cleanup"
+                f"registry retained (MPS stop failed); re-run '{rerun([d.name for d in owned])}' to retry MPS cleanup"
             )
             mps_ok = False
         else:
             result.actions.append("stop MPS (last MPS-enabled config stopped)")
 
-    # Publish the registry. Drop this config's torn-down domains only once MPS
-    # teardown has succeeded (or was not needed); if MPS stop failed, keep them so
-    # a rerun still sees the owning config and retries the MPS cleanup.
+    # 3) Release the stopped domains' kernel drives (Lender keeps its VFIO binding).
+    pci = _kernel_drive_pci(stopped)
+    # A dry run has not stopped the servers, which still hold their drives.
+    br, _ = _module_down(result, f"config {config_name}", pci, dry_run, force=force, running_pci=pci if dry_run else [])
+    released = set(br.released_pci)
+    removed = [(config_name, d.name) for d in stopped if released.issuperset(_kernel_drive_pci([d]))]
+
+    # 4) Publish the registry without the torn-down domains. If the MPS stop failed,
+    # keep them, so a rerun still finds the config and retries MPS.
     publish_removed = removed if mps_ok else []
+    result.actions.append(f"stopped {len(removed)} of {len(owned)} domain(s) for config {config_name}")
+    if len(removed) < len(owned):
+        # The domains the registry keeps (all of them if the MPS stop failed).
+        tracked = [d.name for d in owned if (config_name, d.name) not in publish_removed]
+        result.actions.append(
+            f"{len(tracked)} domain(s) still tracked (teardown incomplete: {', '.join(tracked)}); "
+            f"re-run '{rerun(tracked)}' after resolving the errors above"
+        )
+
     if dry_run:
         result.registry = registry_mod.reconcile_remove_domains(existing, publish_removed)
     else:
@@ -800,71 +1059,40 @@ def stop_config(config_name: str, dry_run: bool = False) -> ApplyResult:
 
 
 @_host_locked
-def stop_all(dry_run: bool = False) -> ApplyResult:
-    """Stop all managed configs/domains and unload the module.
+def stop_all(dry_run: bool = False, force: bool = False) -> ApplyResult:
+    """Stop all servers, then MPS, then the ``stop --module-only --all`` step.
 
-    Domains that fail to stop stay tracked and their failures are reported. The
-    host-global teardown (module unload + MPS stop) runs only when every domain
-    stopped cleanly -- unloading the module while a process still holds a
-    ``/dev/unvmeN`` would fail anyway. If the module unload itself fails, the
-    registry is retained (drives may still be bound) so nothing is orphaned.
-    Re-running ``stop --all`` retries.
+    MPS and the module are torn down only once every domain has stopped. A failed
+    stop or teardown keeps the registry so a rerun retries it.
     """
     result = ApplyResult(config="(all)", dry_run=dry_run)
     existing = registry_mod.read_registry()
 
-    failed: List[RegistryDomain] = []
-    removed: List[Tuple[str, str]] = []  # (config, domain) actually stopped
-    for d in existing.domains:
-        # Skip stopping a domain whose recorded process is already gone (idempotent
-        # rerun, e.g. after a prior MPS/unload failure) -- count it as stopped so
-        # the rerun re-reaches the host-global teardown.
-        already_dead = (
-            not dry_run and bool(d.pid) and not reconcile_mod._domain_alive(d)
-        )
-        if not already_dead:
-            if d.storage_backend == "lender":
-                lr = launcher.stop_domain(
-                    d.config, d.name, d.storage_backend, dry_run=dry_run
-                )
-            else:
-                lr = launcher.stop_domain(d.config, d.name, dry_run=dry_run)
-            if not dry_run and not lr.ok:
-                result.errors.append(
-                    f"domain {d.name} (config {d.config}): stop failed: {_fail_detail(lr)}"
-                )
-                failed.append(d)
-                continue
-        if not dry_run and _remove_managed_profiler_socket(d):
-            result.actions.append(f"removed stale profiler socket for {d.name}")
-        removed.append((d.config, d.name))
+    if not force:
+        busy = _busy_domain_errors(existing.domains)
+        if busy:
+            result.errors.extend(busy)
+            result.registry = existing
+            return result
+
+    removed = [(d.config, d.name) for d in existing.domains if _stop_domain(result, d, dry_run)]
+    failed = len(existing.domains) - len(removed)
     if existing.domains:
-        result.actions.append(
-            f"stopped {len(existing.domains) - len(failed)} of "
-            f"{len(existing.domains)} domain(s)"
-        )
+        result.actions.append(f"stopped {len(removed)} of {len(existing.domains)} domain(s)")
 
     if failed:
         # Some domains still running: skip the host-global unload/MPS stop
         # (unsafe while devices are in use) and keep the registry intact.
         result.errors.append(
-            f"{len(failed)} domain(s) still running; skipped module unload and "
+            f"{failed} domain(s) still running; skipped module unload and "
             f"MPS stop -- re-run 'scadactl stop --all' after resolving the errors above"
         )
         result.registry = existing
         return result
 
-    # Every domain stopped: tear down host-global state.
+    # Every domain stopped: MPS, then the `stop --module-only --all` step.
     unload_ok = True
     mps_ok = True
-    kernel_domains = any(d.storage_backend == "kernel" for d in existing.domains)
-    if existing.active_configs and kernel_domains:
-        br = binding.unbind_all(dry_run=dry_run)
-        if not dry_run and not br.ok:
-            result.errors.append(f"full unbind/module unload failed: {_fail_detail(br)}")
-            unload_ok = False
-        else:
-            result.actions.append("full unbind + module unload")
     if existing.active_configs:
         # Only quit the host-global MPS daemon if a managed config actually
         # enabled it; a non-MPS config must not disturb an MPS daemon that may
@@ -876,15 +1104,19 @@ def stop_all(dry_run: bool = False) -> ApplyResult:
                 mps_ok = False
             else:
                 result.actions.append("stop MPS")
+    # Even with an empty registry: drives bound by `apply --module-only` are unregistered.
+    registered = _kernel_drive_pci(existing.domains)
+    # A dry run has not stopped the servers, which still hold the registered drives.
+    _, unload_ok = _module_down(
+        result, "host", None, dry_run, force=force, running_pci=registered if dry_run else [], registered=registered
+    )
 
     if not unload_ok or not mps_ok:
         # Drives may still be bound and/or the MPS daemon may still be up; keep the
         # registry so the failed teardown stays tracked and a rerun retries it (the
         # already-dead domains are skipped on rerun, so it re-reaches this step).
         reason = "module unload failed" if not unload_ok else "MPS stop failed"
-        result.actions.append(
-            f"registry retained ({reason}); re-run 'scadactl stop --all'"
-        )
+        result.actions.append(f"registry retained ({reason}); re-run 'scadactl stop --all'")
         result.registry = existing
         return result
 
@@ -893,7 +1125,5 @@ def stop_all(dry_run: bool = False) -> ApplyResult:
     if dry_run:
         result.registry = registry_mod.reconcile_remove_domains(existing, removed)
     else:
-        result.registry = registry_mod.update_registry(
-            lambda cur: registry_mod.reconcile_remove_domains(cur, removed)
-        )
+        result.registry = registry_mod.update_registry(lambda cur: registry_mod.reconcile_remove_domains(cur, removed))
     return result

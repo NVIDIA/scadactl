@@ -13,9 +13,7 @@ SCRIPT = Path(__file__).parents[1] / "scripts" / "manage-scada-domains"
 
 
 def _run(*args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [str(SCRIPT), *args], capture_output=True, text=True, check=False
-    )
+    return subprocess.run([str(SCRIPT), *args], capture_output=True, text=True, check=False)
 
 
 def test_manager_is_executable() -> None:

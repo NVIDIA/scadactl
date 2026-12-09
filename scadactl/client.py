@@ -27,9 +27,7 @@ class GpuNotVisible(Exception):
 
     def __init__(self, domain: RegistryDomain):
         self.domain = domain
-        super().__init__(
-            f"domain {domain.name} GPU {domain.gpu_uuid} not visible in this environment"
-        )
+        super().__init__(f"domain {domain.name} GPU {domain.gpu_uuid} not visible in this environment")
 
 
 # --------------------------------------------------------------------------- #
@@ -53,10 +51,7 @@ def visible_gpus() -> List[Dict[str, Optional[str]]]:
     try:
         pynvml.nvmlInit()
     except Exception as exc:
-        raise RuntimeError(
-            f"NVML init failed ({exc}); is the NVIDIA driver visible in this "
-            f"container/host?"
-        ) from exc
+        raise RuntimeError(f"NVML init failed ({exc}); is the NVIDIA driver visible in this container/host?") from exc
     out: List[Dict[str, Optional[str]]] = []
     try:
         for i in range(pynvml.nvmlDeviceGetCount()):
@@ -78,9 +73,7 @@ def visible_gpus() -> List[Dict[str, Optional[str]]]:
     return out
 
 
-def map_domain_to_ordinal(
-    domain: RegistryDomain, visible: List[Dict[str, Optional[str]]]
-) -> Optional[int]:
+def map_domain_to_ordinal(domain: RegistryDomain, visible: List[Dict[str, Optional[str]]]) -> Optional[int]:
     """Map a domain to a container CUDA ordinal by UUID (preferred) or PCI.
 
     Pure function over a ``visible`` list, so it is unit-testable without NVML.
@@ -90,9 +83,7 @@ def map_domain_to_ordinal(
         if domain.gpu_uuid and g.get("uuid") == domain.gpu_uuid:
             return int(g["ordinal"])
     for g in visible:
-        if domain.gpu_pci_bus_id and _norm_pci(g.get("pci_bus_id")) == _norm_pci(
-            domain.gpu_pci_bus_id
-        ):
+        if domain.gpu_pci_bus_id and _norm_pci(g.get("pci_bus_id")) == _norm_pci(domain.gpu_pci_bus_id):
             return int(g["ordinal"])
     return None
 
@@ -166,9 +157,7 @@ class DomainView:
     status: str
 
 
-def list_domains(
-    reg: Registry, visible: Optional[List[Dict[str, Optional[str]]]] = None
-) -> List[DomainView]:
+def list_domains(reg: Registry, visible: Optional[List[Dict[str, Optional[str]]]] = None) -> List[DomainView]:
     """Build the ``scadactl domains`` view for the current environment."""
     if visible is None:
         try:
@@ -298,8 +287,8 @@ def check_client(
         )
 
     # Derive the mounts from the *active* paths so the hint stays correct when
-    # SCADA_RUNTIME_DIR / CUDA_MPS_PIPE_DIRECTORY / CUDA_MPS_LOG_DIRECTORY are
-    # overridden, rather than printing hardcoded defaults. The socket mount comes
+    # CUDA_MPS_PIPE_DIRECTORY / CUDA_MPS_LOG_DIRECTORY are overridden, rather
+    # than printing hardcoded defaults. The socket mount comes
     # from the domain's own stored socket path (baked in at apply time), which is
     # authoritative even if it lives outside the current runtime dir.
     socket_dir = os.path.dirname(d.socket) or registry_mod.runtime_dir()

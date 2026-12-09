@@ -1,3 +1,13 @@
+scadactl (0.6.1-1) unstable; urgency=medium
+
+  * Add drive benchmarking and expand host diagnostics.
+  * Add domain-scoped and module-only lifecycle operations and configuration
+    enable and disable commands.
+  * Refuse to stop domains with connected clients unless forced.
+  * Use the fixed managed runtime directory under /var/run/scada.
+
+ -- NVIDIA scadactl Maintainers <noreply@nvidia.com>  Wed, 18 Nov 2026 15:03:02 -0800
+
 scadactl (0.6.0-1) unstable; urgency=medium
 
   * Initial Debian packaging.

@@ -31,6 +31,7 @@ the real interfaces but lazy-imported and guarded so they degrade gracefully.
     registry.py                  atomic locked read/write + reconcile semantics
     policy.py                    host device allow/block lists (inventory annotation)
     client.py                    container ordinal mapping; run/env/domains/check-client
+    test.py                      benchmarks against a config's drives
     diagnostics.py               status / doctor / logs
     backend/
       binding.py                 wraps scada-load-/scada-unload-modules
@@ -60,7 +61,7 @@ installs the CLI, Python modules, and `manage-scada-domains`:
 
 ```shell
 dpkg-buildpackage -us -uc -b
-sudo apt install ../scadactl_0.6.0-1_all.deb
+sudo apt install ../scadactl_0.6.1-1_all.deb
 ```
 
 Storage drivers, backend capabilities, and `scada-swap-domain` are installed
@@ -69,19 +70,20 @@ boundary and [packaging/README.md](packaging/README.md) for installed paths.
 
 ## Commands
 
-Configs are managed, name-addressable objects in a store at `/etc/scada/configs`
-(`init`/`edit`/`import` save there; `list`/`show` read it). Every
-config-consuming command takes either a bare **store NAME** or **`-f FILE`**
-(kubectl-style; mutually exclusive).
+Configs are managed, name-addressable objects in a store at
+`/etc/scada/conf-available` (`init`/`edit`/`import` save there; `list`/`show`
+read it). Every config-consuming command takes either a bare **store NAME** or
+**`-f FILE`** (kubectl-style; mutually exclusive).
 
 | Command | Purpose |
 | --- | --- |
 | `scadactl inventory [--json]` | Show GPUs, drives, aliases, topology, binding state |
 | `scadactl config init [--empty\|--gpus\|--drives] [-o FILE] [--force]` | Create a config (saves to the store) |
-| `scadactl config list [--json]` | List stored configs (name, domains, created/modified, active) |
+| `scadactl config list [--enabled] [--flatten] [--json]` | List stored configs (name, domains, created/modified, active, enabled) |
 | `scadactl config show NAME\|-f FILE [--json]` | Show a config's details |
-| `scadactl config edit NAME\|-f FILE` | Interactively edit a config |
+| `scadactl config edit NAME\|-f FILE [--force]` | Interactively edit a config |
 | `scadactl config rm NAME` | Delete a stored config |
+| `scadactl config enable\|disable NAME` | Enable or disable offering a stored config to external schedulers |
 | `scadactl config import FILE [--force]` | Register an external config file into the store |
 | `scadactl config compat <configs…> [-f FILE…] [--json]` | Can these configs run concurrently? |
 | `scadactl config validate NAME\|-f FILE [--json]` | Validate (correctness/lint) |
@@ -90,15 +92,41 @@ config-consuming command takes either a bare **store NAME** or **`-f FILE`**
 | `scadactl policy allow\|unallow [--gpus …] [--drives …]` | Confine SCADA to an allow-list / lift it (admin) |
 | `scadactl policy list [--json]` | Show the effective device policy per device |
 | `scadactl policy clear [--all\|--block\|--allow]` | Clear policy lists (admin) |
-| `scadactl apply NAME\|-f FILE [--dry-run [--commands] [--json]] [--force]` | Preview (`--dry-run`) or reconcile the host (`--force` overrides policy) |
-| `scadactl stop --config NAME \| --all [--dry-run]` | Stop managed domains |
+| `scadactl apply NAME\|-f FILE [--domains a,b] [--dry-run [--commands] [--json]] [--force] [--module-only]` | Preview (`--dry-run`) or reconcile the host (`--force` overrides policy) |
+| `scadactl stop --config NAME \| --all \| -f FILE [--domains a,b] [--dry-run] [--force] [--module-only]` | Stop managed domains |
 | `scadactl status [--details] [--json]` | Active domains, sockets, health, drives |
 | `scadactl logs [--domains a,b] [--json]` | Per-domain log paths (newest run first) |
 | `scadactl domains [--json]` | Domains usable from the current environment |
-| `scadactl run --domain\|--domains -- CMD` | Run with process-local CUDA + SCADA env |
-| `scadactl env --domain\|--domains [--json]` | Print exports / JSON (`domain_count`) |
+| `scadactl run --domains NAME[,NAME...] -- CMD` | Run with process-local CUDA + SCADA env |
+| `scadactl env --domains NAME[,NAME...] [--json]` | Print exports / JSON (`domain_count`) |
 | `scadactl check-client --domain NAME` | Container visibility diagnostic + docker fix |
-| `scadactl doctor [--logs]` | Host + domain checks, registry vs live state |
+| `scadactl test [--config NAME] [--domain …] [--drives …] [--modes …] [--scale [MAX_N]\|--cycle] [--dry-run] [--json]` | Run benchmarks against a config's drives |
+| `scadactl doctor [--logs] [--check ALL\|ID,…] [--fix ALL\|ID,… [--dry-run]] [--list-ids] [--json]` | Host + domain checks, registry vs live state |
+
+External schedulers (such as Kubernetes) may offer enabled configs to users.
+`config enable NAME` links `/etc/scada/conf-enabled/NAME.yaml ->
+../conf-available/NAME.yaml`, and `config disable NAME` removes it. Enabled
+configs must be able to run together, so `config enable` refuses a config that:
+
+- fails `config validate` on this host (what runs now aside), or cannot be
+  checked because the inventory cannot be read;
+- has no domains, or uses a device the host policy blocks;
+- lacks an id: a GPU needs `gpu_uuid` and `gpu_pci_bus_id`, a drive `serial` and
+  `pci_bus_id` (a Storage Lender drive only `pci_bus_id`), as `config init` and
+  `add-domain` write them;
+- clashes with an enabled config: a shared GPU, drive or domain name, another
+  MPS mode, or a second `legacy_nsys` config.
+
+The same checks keep guarding enabled configs:
+
+- saving one (`import`, `edit`, `init`) runs them, even with `--force`;
+- `policy block`/`allow`/`unallow` refuse to block a device of one;
+- an entry broken by hand (failing the checks, or a copy instead of a link)
+  blocks these changes until fixed or disabled, shows as `broken` in `config
+  list`, and makes `config list --enabled` exit 1.
+
+Files given to `init --output`, `edit -f` and `add-domain -f` must be outside
+`conf-available` and `conf-enabled`.
 
 Preview model (kubectl-style): **`validate`** answers "is the config correct?";
 **`apply --dry-run`** is the single preview of what would change (add `--commands`
@@ -111,11 +139,17 @@ executes.
 blindly replaying setup. On re-run, each resource resolves to one of these outcomes:
 
 - **Unchanged re-apply** (config matches the registry, all domains healthy) → **no-op**: exits success, changes nothing.
-- **Edited active config** → **refused**: an active config is immutable in place (the registry, not the edited file, is the comparison basis). Stop the config first (`scadactl stop --config <name>`), then apply the new version.
+- **Edited active config** → **refused** if a running domain changed or was removed, or the domain groups of running domains changed (a group renamed, added, or its running members or their order changed): a running domain is immutable in place (the registry, not the edited file, is the comparison basis). Stop the config first (`scadactl stop --config <name>`), then apply the new version. A domain that is not running (e.g. newly added) is built, and group changes that involve only such domains are applied.
 - **Resource held by another active config** → **hard error**: `apply` never seizes a managed resource. Stop the owning config first.
-- **Unmanaged orphan** (on host but not in registry) → **reclaimed**: torn down and rebuilt. `apply --dry-run` warns loudly before this happens.
+- **Idle unregistered unvme drive** (e.g. after `apply --module-only`) → **adopted**: used as is, not rebound.
 - **Dead managed domain** (recorded in registry but process died) → **self-healed**: only the missing pieces are rebuilt.
-- **Unvme drive held by live unregistered process** → **error**: cannot be freed (no device-targeted backend kill yet). Fix manually or try a different config. This kernel-only reclaim rule does not apply to Storage Lender domains.
+- **Unvme drive held by an unregistered process**, or whose use cannot be checked (no `fuser`) → **error**. Fix manually or try a different config. Kernel backend only.
+
+`--domains a,b` limits `apply` or `stop` to those domains of the config (domain
+names only, no groups or `all`). A config can run only some of its domains:
+`apply` builds the ones not running, and stopping the last one stops the config.
+Running domains outside the selection are still compared, so editing one is
+still refused.
 
 Device policy (admin, host-wide): mark physical devices off-limits or confine
 SCADA to an allow-list. `scadactl policy block --gpus gpu2 --reason "reserved"` adds
@@ -136,9 +170,10 @@ attribute (`/sys/class/unvme/unvme<N>/size_bytes`) for drives already bound to
 `unvme`; either may be absent/`unknown` on older drivers, in which case both
 fields are `None` and the table cell is blank (never an error).
 
-The runtime directory defaults to `/var/run/scada` (override `SCADA_RUNTIME_DIR`),
-and the config store to `/etc/scada/configs` (override `SCADA_CONFIG_DIR`; both
-used by the tests). The domain manager defaults to the project-owned
+Managed sockets, the registry, and locks use `/var/run/scada`.
+The config directory defaults to `/etc/scada` (override `SCADA_CONFIG_DIR`); the
+store is its `conf-available/`, and enabled links are in `conf-enabled/`.
+The domain manager defaults to the project-owned
 `/usr/sbin/manage-scada-domains`. Kernel-backed storage additionally requires
 the UNVMe runtime's `/usr/sbin/scada-load-modules` and
 `/usr/sbin/scada-unload-modules` capabilities. Override these paths with
@@ -192,7 +227,7 @@ Then preview and apply it as usual:
 sudo scadactl apply -f config.yaml --dry-run --commands
 sudo scadactl apply -f config.yaml
 # In the authorized user's new login session:
-scadactl run --domain gpu0_domain -- /usr/bin/vectoradd
+scadactl run --domains gpu0_domain -- /usr/bin/vectoradd
 ```
 
 Multiuser MPS starts the root control daemon with
@@ -231,9 +266,9 @@ client env generation + ordinal mapping + group resolution, alias<->id resolutio
 UNVMe sysfs correlation, drive availability + device policy (allow/block decisions,
 inventory annotation, apply gating), doctor checks, the config store + management
 commands (list/show/edit/rm/import/compat) and apply-by-name, the interactive
-wizard (build + edit), and CLI dispatch. It mocks NVML/sysfs/subprocess and points
-`SCADA_RUNTIME_DIR` / `SCADA_CONFIG_DIR` / `SCADA_POLICY_FILE` at tmp dirs, so it
-passes with no GPU and no root.
+wizard (build + edit), and CLI dispatch. It mocks NVML/sysfs/subprocess and uses
+temporary directories for the registry, locks, config store, and device policy,
+so it passes with no GPU and no root.
 
 ### Storage backends
 
@@ -250,7 +285,7 @@ not currently expose a discovery API, so a vfio candidate is treated as
 optimistically usable rather than service-verified; a failed Lender launch is
 reported normally by `apply`.
 
-Kernel `apply` retains the bind/reclaim/unbind lifecycle and launches with
+Kernel `apply` retains the bind/unbind lifecycle and launches with
 `/dev/unvme*` device nodes. Lender `apply` performs neither bind nor unbind and
 launches the `scada-swap-domain` binary supplied by the installed Lender server
 package with PCI BDFs. `STORAGE_LENDER_SOCKET` can be set in the existing global
@@ -258,9 +293,11 @@ or per-domain `server_env`; if unset, the runtime uses
 `/run/storage-lender/api.sock`.
 
 Before a non-dry-run Lender apply, `scadactl` requires that service socket to
-exist. After every domain launch it waits (five seconds by default, configurable
-with `SCADA_DOMAIN_READY_TIMEOUT_SEC`) for the expected SCADA domain socket before
-publishing the domain to the registry; a timeout rolls the launch back.
+exist. For either backend, an apply waits up to 30 seconds per domain for the
+SCADA domain socket before publishing the domain to the registry. Set
+`SCADA_DOMAIN_READY_TIMEOUT_SEC` to override the timeout in seconds. If a server
+exits during startup, `scadactl` reports the failure, the server log path, and
+recent log output when available. Apply rolls back on an exit or timeout.
 
 For non-interactive Lender authoring, select a vfio-pci candidate by its PCI BDF
 from `scadactl inventory`. Replace the example BDF below with that candidate:
@@ -295,7 +332,8 @@ BDFs and skip kernel binding and unbinding. MPS control uses
 
 Managed profiler endpoints use
 `/var/run/scada/scadad.profiler.gpu<N>.sock`. The single-domain `legacy_nsys`
-mode uses `/tmp/scada_profiler_socket`.
+mode uses `/tmp/scada_profiler_socket`, so only one such config can run at a
+time.
 
 UNVMe identity correlation reads
 `/sys/class/unvme/unvme<N>/{serial,address,model}`. GPU selection uses NVML

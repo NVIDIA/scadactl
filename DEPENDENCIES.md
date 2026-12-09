@@ -22,13 +22,16 @@ repository or its source archive.
 
 | Capability | Commands or package | Used by |
 | --- | --- | --- |
-| NVMe discovery | `nvme` (`nvme-cli`) | Inventory and stable identity |
+| NVMe discovery | `nvme` (`nvme-cli`) | Inventory, stable identity, and health check |
+| PCI inspection | `lspci`, `setpci` (`pciutils`) | PCIe checks and fixes |
+| Kernel module inspection | `modinfo` (`kmod`) | Driver variant check |
 | Process inspection | `fuser` (`psmisc`) | Safe reconciliation and teardown |
 | Process management | `pgrep`, `pkill` (`procps`) | MPS detection and explicit force-stop recovery |
 | Block-device inspection | `lsblk` (`util-linux`) | Advisory drive availability |
 | Shell runtime | Bash 4+ | Domain manager |
 | NVIDIA management | `nvidia-smi` | GPU index resolution by the domain manager |
 | CUDA MPS | `nvidia-cuda-mps-control` | MPS lifecycle when enabled |
+| Flexible I/O Tester | `fio` | Drive benchmarking |
 
 The Debian package declares the generally available host utilities. NVIDIA
 driver and CUDA components remain deployment-specific.
@@ -91,6 +94,7 @@ tools pulled in by that environment require their own dependency assessment.
 | Domain lifecycle | `manage-scada-domains` from this project and a compatible `scada-swap-domain` binary |
 | Kernel storage backend | `/usr/sbin/scada-load-modules`, `/usr/sbin/scada-unload-modules`, and the UNVMe driver/runtime |
 | Lender storage backend | Storage Lender service and socket plus a lender-compatible `scada-swap-domain` |
+| UNVMe benchmarking | A separately supplied `sol_benchmark` executable selected by `SCADA_UNVME_BENCH` |
 
 The kernel and lender backends are alternatives. Installing this repository
 alone provides the control plane and domain manager, but not either backend's

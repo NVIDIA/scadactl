@@ -12,14 +12,16 @@ identifiers.
 
 from __future__ import annotations
 
+import dataclasses
 import os
+import re
 import tempfile
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence, Union
 
 import yaml
 
-from scadactl import identity
+from scadactl import identity, registry as registry_mod
 from scadactl.models import (
     CONFIG_SCHEMA_VERSION,
     Domain,
@@ -29,6 +31,20 @@ from scadactl.models import (
     PROFILER_ENDPOINT_MODE_LEGACY_NSYS,
     PROFILER_ENDPOINT_MODES,
 )
+
+# Names go into `--domains a,b` and printed commands: no comma, space or shell
+# character, and no leading "-".
+_SELECTABLE_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+_SELECTABLE_NAME_HINT = "use letters, digits, '_', '.' or '-', not starting with '-' or '.'"
+
+
+def _domain_name_error(name: str) -> Optional[str]:
+    """Why ``name`` cannot name a domain, or None when it can."""
+    if not _SELECTABLE_NAME_RE.fullmatch(name):
+        return f"invalid domain name {name!r}: {_SELECTABLE_NAME_HINT}"
+    if name == "all":
+        return "domain name 'all' is reserved: 'scadactl run --domains all' selects every domain"
+    return None
 
 
 # --------------------------------------------------------------------------- #
@@ -64,7 +80,30 @@ def load_config(path: str) -> Config:
             raise ValueError(f"config {path}: invalid YAML: {exc}") from exc
     if not isinstance(data, dict):
         raise ValueError(f"config {path}: top-level YAML must be a mapping")
+    unquoted = _non_string_names(data)
+    if unquoted:
+        raise ValueError(
+            f"config {path}: {', '.join(unquoted)} {'is not a string' if len(unquoted) == 1 else 'are not strings'}; "
+            f'quote names in YAML (name: "7"), where an unquoted 7, yes or ~ is a number, boolean or null'
+        )
     return Config.from_dict(data)
+
+
+def _non_string_names(data: Dict) -> List[str]:
+    """The config, domain and group names YAML read as non-strings (``007`` as ``7``, ``yes`` as ``True``)."""
+    found = [f"config name {data['name']!r}"] if "name" in data and not isinstance(data["name"], str) else []
+    found.extend(
+        f"domain name {dom['name']!r}"
+        for dom in data.get("domains") or []
+        if isinstance(dom, dict) and "name" in dom and not isinstance(dom["name"], str)
+    )
+    groups = data.get("domain_groups")
+    for grp, members in groups.items() if isinstance(groups, dict) else []:
+        if not isinstance(grp, str):
+            found.append(f"domain_group name {grp!r}")
+        if isinstance(members, list):
+            found.extend(f"member {m!r} of domain_group {grp}" for m in members if not isinstance(m, str))
+    return found
 
 
 def dump_config(config: Config) -> str:
@@ -119,11 +158,7 @@ def summarize(config: Config, inventory: Optional[Inventory] = None) -> str:
         lines.append(f"  Storage backend: {d.storage_backend}")
         lines.append(f"  Socket group: {d.socket_group or '(root only)'}")
         for dr in d.drives:
-            rd = (
-                identity.resolve_drive(inventory, dr.serial or dr.pci_bus_id)
-                if inventory
-                else None
-            )
+            rd = identity.resolve_drive(inventory, dr.serial or dr.pci_bus_id) if inventory else None
             if rd:
                 lines.append(f"  NVME: {rd.alias}, {rd.model or ''}, {rd.pci_bus_id or ''}")
             else:
@@ -144,13 +179,91 @@ def summarize(config: Config, inventory: Optional[Inventory] = None) -> str:
     return "\n".join(lines)
 
 
+def resolve_domains(
+    config_name: str, tokens: Sequence[str], names: Sequence[str], groups: Optional[Dict[str, List[str]]] = None
+) -> List[str]:
+    """``tokens`` without repeats, each checked against the domain ``names``.
+
+    Raises ``ValueError`` for a token that is not a domain, with a hint when it is a group or ``all``.
+    """
+    names = list(dict.fromkeys(names))
+    selected = list(dict.fromkeys(tokens))
+    unknown = [t for t in selected if t not in names]
+    if unknown:
+        groups = groups or {}
+        grouped = [f"{t}: {', '.join(groups[t])}" for t in unknown if t in groups]
+        raise ValueError(
+            f"config '{config_name}' has no domain {', '.join(unknown)} (domains: {', '.join(names) or 'none'})"
+            + (f"; --domains takes domain names, not groups ({'; '.join(grouped)})" if grouped else "")
+            + ("; leave out --domains for every domain" if "all" in unknown else "")
+        )
+    return selected
+
+
+def check_domain_names(names: Optional[Sequence[str]]) -> None:
+    """Refuse a bare string (``TypeError``: ``in`` would match substrings) or an empty list (``ValueError``)."""
+    if isinstance(names, str):
+        raise TypeError(f"domain names must be a list, not the string {names!r}")
+    if names is not None and not names:
+        raise ValueError("no domain selected: the list of domain names is empty")
+
+
+def select_domains(config: Config, names: Optional[Sequence[str]]) -> Config:
+    """``config`` limited to the domains ``names`` (``None``: all), its groups trimmed to them.
+
+    Raises ``ValueError`` for a name the config does not define (see :func:`resolve_domains`).
+    """
+    check_domain_names(names)
+    if names is None:
+        return config
+    names = resolve_domains(config.name, names, [d.name for d in config.domains], config.domain_groups)
+    return dataclasses.replace(
+        config,
+        domains=[d for d in config.domains if d.name in names],
+        domain_groups=registry_mod.groups_of(config.domain_groups, names),
+    )
+
+
+@dataclass(frozen=True)
+class DomainSelection:
+    """Some domains of a config (``apply --domains``); build it with :meth:`of`.
+
+    ``config`` is the whole config, for the cross-domain rules and the registry.
+    ``scoped`` holds only the selected domains, for devices, commands and per-domain checks.
+    """
+
+    config: Config
+    scoped: Config
+
+    __hash__ = None  # holds a mutable Config
+
+    @classmethod
+    def of(cls, config: Config, names: Optional[Sequence[str]] = None) -> "DomainSelection":
+        """Select ``names`` (``None``: all) of ``config``; see :func:`select_domains`."""
+        return cls(config, select_domains(config, names))
+
+    def __contains__(self, name: str) -> bool:
+        return any(d.name == name for d in self.scoped.domains)
+
+    @property
+    def partial(self) -> bool:
+        """True when some of the config's domains are left out."""
+        return len(self.scoped.domains) < len(self.config.domains)
+
+
+def as_selection(config: Union[Config, DomainSelection]) -> DomainSelection:
+    """``config`` as a :class:`DomainSelection`; a plain config selects every domain."""
+    return config if isinstance(config, DomainSelection) else DomainSelection.of(config)
+
+
 # --------------------------------------------------------------------------- #
 # Validation
 # --------------------------------------------------------------------------- #
 def validate_config(
-    config: Config,
+    config: Union[Config, DomainSelection],
     inventory: Optional[Inventory] = None,
     registry=None,
+    refuse_blocked: bool = False,
 ) -> ValidationResult:
     """Validate a single config against the configuration rules.
 
@@ -160,25 +273,31 @@ def validate_config(
       * drive serial and PCI bus id that identify different inventory drives
       * alias input that cannot be resolved to a stable identifier
       * duplicate domain names
+      * an invalid domain or group name, or a domain named ``all``
       * duplicate drive ownership across domains
       * the same drive listed more than once within one domain
       * duplicate GPU ownership across domains
-      * domain with no drives
+      * domain with no GPU or no drives
       * socket group that does not exist when the config requires one
+      * with ``refuse_blocked``, a device the host policy blocks (apply's refusal
+        without ``--force``)
 
     WARN (``warnings``):
       * alias input that resolves but would be unstable if written directly
       * resource (GPU/drive) already in use by a running domain not managed
         by this config (checkable when ``registry`` is provided)
+      * without ``refuse_blocked``, a device the host policy blocks
+
+    For a :class:`DomainSelection`, the per-domain, inventory, policy and registry
+    checks cover the selected domains; the cross-domain rules cover the whole config.
     """
     res = ValidationResult()
+    sel = as_selection(config)
+    config, scoped = sel.config, sel.scoped
 
     if config.profiler_endpoint_mode not in PROFILER_ENDPOINT_MODES:
         modes = ", ".join(sorted(PROFILER_ENDPOINT_MODES))
-        res.errors.append(
-            f"profiler.endpoint_mode must be one of: {modes} "
-            f"(got {config.profiler_endpoint_mode!r})"
-        )
+        res.errors.append(f"profiler.endpoint_mode must be one of: {modes} (got {config.profiler_endpoint_mode!r})")
     elif config.profiler_endpoint_mode == PROFILER_ENDPOINT_MODE_LEGACY_NSYS:
         if len(config.domains) != 1:
             res.errors.append(
@@ -186,15 +305,16 @@ def validate_config(
                 "use 'managed' for multi-GPU configurations"
             )
         if registry is not None:
-            owners = sorted({
-                d.config for d in registry.domains
-                if d.config != config.name
-                and d.profiler_endpoint_mode == PROFILER_ENDPOINT_MODE_LEGACY_NSYS
-            })
+            owners = sorted(
+                {
+                    d.config
+                    for d in registry.domains
+                    if d.config != config.name and d.profiler_endpoint_mode == PROFILER_ENDPOINT_MODE_LEGACY_NSYS
+                }
+            )
             if owners:
                 res.errors.append(
-                    "profiler.endpoint_mode 'legacy_nsys' is already owned by active "
-                    f"config(s): {', '.join(owners)}"
+                    f"profiler.endpoint_mode 'legacy_nsys' is already owned by active config(s): {', '.join(owners)}"
                 )
 
     # Duplicate domain names.
@@ -203,6 +323,9 @@ def validate_config(
         if d.name in seen_names:
             res.errors.append(f"duplicate domain name: {d.name}")
         seen_names.add(d.name)
+        name_error = _domain_name_error(d.name)
+        if name_error:
+            res.errors.append(name_error)
 
     # Duplicate drive ownership across domains (by serial and by PCI).
     # Also check for duplicate drives within one domain.
@@ -228,10 +351,7 @@ def validate_config(
             # Check for cross-domain duplicate
             for tag, ident in tags_with_idents:
                 if tag in drive_owner and drive_owner[tag] != d.name:
-                    res.errors.append(
-                        f"drive {ident} owned by multiple domains "
-                        f"({drive_owner[tag]} and {d.name})"
-                    )
+                    res.errors.append(f"drive {ident} owned by multiple domains ({drive_owner[tag]} and {d.name})")
 
             # Add to tracking
             for tag, _ in tags_with_idents:
@@ -247,10 +367,7 @@ def validate_config(
                 continue
             tag = f"{kind}:{value}"
             if tag in gpu_owner and gpu_owner[tag] != d.name:
-                res.errors.append(
-                    f"GPU {value} owned by multiple domains "
-                    f"({gpu_owner[tag]} and {d.name})"
-                )
+                res.errors.append(f"GPU {value} owned by multiple domains ({gpu_owner[tag]} and {d.name})")
             gpu_owner.setdefault(tag, d.name)
 
     # Debian packages install one server backend at a time, under the same
@@ -269,13 +386,14 @@ def validate_config(
         res.errors.append("mps.multiuser requires mps.enabled: true")
 
     # Per-domain checks.
-    for d in config.domains:
+    for d in scoped.domains:
         if d.storage_backend not in ("kernel", "lender"):
             res.errors.append(
-                f"domain {d.name}: invalid storage_backend '{d.storage_backend}'; "
-                "expected 'kernel' or 'lender'"
+                f"domain {d.name}: invalid storage_backend '{d.storage_backend}'; expected 'kernel' or 'lender'"
             )
-        # Domain with no drives.
+        # Domain with no GPU (e.g. both ids a YAML null) or no drives.
+        if not (d.gpu_uuid or d.gpu_pci_bus_id):
+            res.errors.append(f"domain {d.name} has no GPU")
         if not d.drives:
             res.errors.append(f"domain {d.name} has no drives")
 
@@ -295,14 +413,12 @@ def validate_config(
         # Socket group existence (only when the config requires one).
         if d.socket_group:
             if not _group_exists(d.socket_group):
-                res.errors.append(
-                    f"domain {d.name}: socket group '{d.socket_group}' does not exist"
-                )
+                res.errors.append(f"domain {d.name}: socket group '{d.socket_group}' does not exist")
 
     # Inventory-dependent identity checks.
     if inventory is not None:
-        _validate_against_inventory(config, inventory, res)
-        _warn_blocked_devices(config, inventory, res)
+        _validate_against_inventory(scoped, inventory, res)
+        _check_blocked_devices(scoped, inventory, res, refuse_blocked)
 
     # Registry-dependent resource-in-use warnings.
     if registry is not None:
@@ -318,22 +434,23 @@ def validate_config(
                     f"active config '{entry.name}' requests a different MPS mode; "
                     "configs sharing MPS must use the same mps.multiuser setting"
                 )
-        _validate_against_registry(config, registry, res)
+        _validate_against_registry(scoped, registry, res)
 
-    # domain_groups reference real domains.
+    # A group must name real domains and not share a domain's name, or
+    # `run --domains NAME` would mean two things.
     for grp, members in config.domain_groups.items():
+        if not (isinstance(grp, str) and _SELECTABLE_NAME_RE.fullmatch(grp)):
+            res.errors.append(f"invalid domain_group name {grp!r}: {_SELECTABLE_NAME_HINT}")
+        if grp in seen_names:
+            res.errors.append(f"domain_group '{grp}' has the name of a domain; group and domain names must differ")
         for m in members:
             if m not in seen_names:
-                res.errors.append(
-                    f"domain_group '{grp}' references unknown domain '{m}'"
-                )
+                res.errors.append(f"domain_group '{grp}' references unknown domain '{m}'")
 
     return res
 
 
-def _validate_against_inventory(
-    config: Config, inv: Inventory, res: ValidationResult
-) -> None:
+def _validate_against_inventory(config: Config, inv: Inventory, res: ValidationResult) -> None:
     gpu_uuids = {g.uuid for g in inv.gpus if g.uuid}
     gpu_pcis = {g.pci_bus_id for g in inv.gpus if g.pci_bus_id}
     gpu_by_uuid = {g.uuid: g for g in inv.gpus if g.uuid}
@@ -348,20 +465,14 @@ def _validate_against_inventory(
         if d.gpu_uuid and d.gpu_uuid not in gpu_uuids:
             # Could be an unresolvable alias or simply unknown.
             if identity.is_alias_token(d.gpu_uuid):
-                res.errors.append(
-                    f"domain {d.name}: GPU alias '{d.gpu_uuid}' cannot be resolved"
-                )
+                res.errors.append(f"domain {d.name}: GPU alias '{d.gpu_uuid}' cannot be resolved")
             else:
                 res.errors.append(f"domain {d.name}: unknown GPU UUID {d.gpu_uuid}")
         if d.gpu_pci_bus_id and d.gpu_pci_bus_id not in gpu_pcis:
             if identity.is_alias_token(d.gpu_pci_bus_id):
-                res.errors.append(
-                    f"domain {d.name}: GPU alias '{d.gpu_pci_bus_id}' cannot be resolved"
-                )
+                res.errors.append(f"domain {d.name}: GPU alias '{d.gpu_pci_bus_id}' cannot be resolved")
             else:
-                res.errors.append(
-                    f"domain {d.name}: unknown GPU PCI bus id {d.gpu_pci_bus_id}"
-                )
+                res.errors.append(f"domain {d.name}: unknown GPU PCI bus id {d.gpu_pci_bus_id}")
         # Verify the GPU UUID and PCI bus id identify the same inventory GPU.
         # (Runtime selection follows the UUID, but apply/policy also resolve by
         # PCI, so a mismatched pair would silently target different GPUs.)
@@ -387,22 +498,14 @@ def _validate_against_inventory(
         for dr in d.drives:
             if dr.serial and dr.serial not in drive_serials:
                 if identity.is_alias_token(dr.serial):
-                    res.errors.append(
-                        f"domain {d.name}: drive alias '{dr.serial}' cannot be resolved"
-                    )
+                    res.errors.append(f"domain {d.name}: drive alias '{dr.serial}' cannot be resolved")
                 else:
-                    res.errors.append(
-                        f"domain {d.name}: unknown drive serial {dr.serial}"
-                    )
+                    res.errors.append(f"domain {d.name}: unknown drive serial {dr.serial}")
             if dr.pci_bus_id and dr.pci_bus_id not in drive_pcis:
                 if identity.is_alias_token(dr.pci_bus_id):
-                    res.errors.append(
-                        f"domain {d.name}: drive alias '{dr.pci_bus_id}' cannot be resolved"
-                    )
+                    res.errors.append(f"domain {d.name}: drive alias '{dr.pci_bus_id}' cannot be resolved")
                 else:
-                    res.errors.append(
-                        f"domain {d.name}: unknown drive PCI bus id {dr.pci_bus_id}"
-                    )
+                    res.errors.append(f"domain {d.name}: unknown drive PCI bus id {dr.pci_bus_id}")
             # Verify that serial and PCI bus id identify the same inventory drive.
             s_drv = drive_by_serial.get(dr.serial)
             p_drv = drive_by_pci.get(dr.pci_bus_id)
@@ -436,7 +539,7 @@ def iter_blocked_selections(config: Config, inv: Inventory):
     """Yield ``(domain_name, kind, alias, reason)`` for each config-selected
     device the host policy blocks. ``kind`` is ``"GPU"`` or ``"drive"``.
 
-    Shared by ``_warn_blocked_devices`` (authoring: warns) and
+    Shared by ``_check_blocked_devices`` (authoring: warns) and
     ``apply._blocked_selections`` (apply: hard-gates without ``--force``) so
     the two do not drift.
     """
@@ -450,13 +553,14 @@ def iter_blocked_selections(config: Config, inv: Inventory):
                 yield d.name, "drive", rd.alias, rd.block_reason
 
 
-def _warn_blocked_devices(config: Config, inv: Inventory, res: ValidationResult) -> None:
-    """Warn when a config selects a device the host policy blocks (apply gates)."""
+def _check_blocked_devices(config: Config, inv: Inventory, res: ValidationResult, refuse: bool) -> None:
+    """Warn about devices the host policy blocks; with ``refuse``, an error as apply gives."""
     for domain, kind, alias, reason in iter_blocked_selections(config, inv):
-        res.warnings.append(
-            f"domain {domain}: {kind} {alias} is blocked by policy "
-            f"({reason}); apply will refuse it without --force"
-        )
+        msg = f"domain {domain}: {kind} {alias} is blocked by policy ({reason})"
+        if refuse:
+            res.errors.append(msg)
+        else:
+            res.warnings.append(f"{msg}; apply will refuse it without --force")
 
 
 def _validate_against_registry(config: Config, registry, res: ValidationResult) -> None:
@@ -489,14 +593,12 @@ def _validate_against_registry(config: Config, registry, res: ValidationResult) 
             )
         if d.gpu_uuid in used_gpus:
             res.warnings.append(
-                f"domain {d.name}: GPU {d.gpu_uuid} already in use by running "
-                f"domain {used_gpus[d.gpu_uuid]}"
+                f"domain {d.name}: GPU {d.gpu_uuid} already in use by running domain {used_gpus[d.gpu_uuid]}"
             )
         for dr in d.drives:
             if dr.serial in used_drives:
                 res.warnings.append(
-                    f"domain {d.name}: drive {dr.serial} already in use by running "
-                    f"domain {used_drives[dr.serial]}"
+                    f"domain {d.name}: drive {dr.serial} already in use by running domain {used_drives[dr.serial]}"
                 )
 
 
@@ -517,19 +619,50 @@ def _group_exists(group: str) -> bool:
 # --------------------------------------------------------------------------- #
 # Composition validation
 # --------------------------------------------------------------------------- #
+def missing_ids(config: Config) -> List[str]:
+    """GPUs and drives ``config`` does not give by both ids; a Lender drive (no serial) needs only its PCI id."""
+    errors = []
+    for d in config.domains:
+        drive_fields = ("pci_bus_id",) if d.storage_backend == "lender" else ("serial", "pci_bus_id")
+        devices = [
+            ("GPU", {"gpu_uuid": d.gpu_uuid, "gpu_pci_bus_id": d.gpu_pci_bus_id}, ("gpu_uuid", "gpu_pci_bus_id"))
+        ]
+        devices += [("drive", {"serial": dr.serial, "pci_bus_id": dr.pci_bus_id}, drive_fields) for dr in d.drives]
+        for kind, ids, required in devices:
+            missing = [field for field in required if not ids[field]]
+            if missing:
+                label = " ".join([kind] + [value for value in ids.values() if value])
+                errors.append(f"domain {d.name}: {label} has no {' or '.join(missing)}")
+    return errors
+
+
+def enable_errors(config: Config) -> List[str]:
+    """Why a valid ``config`` cannot be enabled: no domains, or missing ids."""
+    return (["no domains"] if not config.domains else []) + missing_ids(config)
+
+
 def validate_composition(configs: List[Config]) -> ValidationResult:
     """Validate that a set of configs compose without colliding.
 
     Configs that need the same GPU, drive, or socket namespace (a globally
-    unique domain name) are mutually exclusive at runtime.
+    unique domain name) are mutually exclusive at runtime, and so are two
+    ``legacy_nsys`` configs (one fixed profiler endpoint).
     """
     res = ValidationResult()
     name_owner: Dict[str, str] = {}
-    gpu_owner: Dict[str, str] = {}   # keyed by UUID *and* PCI bus id
+    gpu_owner: Dict[str, str] = {}  # keyed by UUID *and* PCI bus id
     drive_owner: Dict[str, str] = {}  # keyed by serial *and* PCI bus id
     modes = {p.mps_multiuser for p in configs if p.mps_enabled}
     if len(modes) > 1:
         res.errors.append("configs request incompatible MPS modes; use the same mps.multiuser setting")
+    legacy = list(
+        dict.fromkeys(p.name for p in configs if p.profiler_endpoint_mode == PROFILER_ENDPOINT_MODE_LEGACY_NSYS)
+    )
+    if len(legacy) > 1:
+        res.errors.append(
+            f"configs share the legacy_nsys profiler endpoint {registry_mod.LEGACY_NSYS_PROFILER_SOCKET} "
+            f"({' and '.join(legacy)})"
+        )
 
     def _claim(owner: Dict[str, str], keys, kind: str, config_name: str) -> None:
         """Record a device's ownership by each of its stable ids and report the
@@ -542,10 +675,7 @@ def validate_composition(configs: List[Config]) -> ValidationResult:
                 continue
             other = owner.get(key)
             if other is not None and other != config_name and not reported:
-                res.errors.append(
-                    f"composed configs collide on {kind} {key} "
-                    f"({other} and {config_name})"
-                )
+                res.errors.append(f"composed configs collide on {kind} {key} ({other} and {config_name})")
                 reported = True
             owner.setdefault(key, config_name)
 
@@ -553,8 +683,7 @@ def validate_composition(configs: List[Config]) -> ValidationResult:
         for d in p.domains:
             if d.name in name_owner and name_owner[d.name] != p.name:
                 res.errors.append(
-                    f"composed configs collide on domain name '{d.name}' "
-                    f"({name_owner[d.name]} and {p.name})"
+                    f"composed configs collide on domain name '{d.name}' ({name_owner[d.name]} and {p.name})"
                 )
             name_owner.setdefault(d.name, p.name)
 
@@ -579,15 +708,9 @@ def resolve_domain_aliases(domain: Domain, inv: Inventory) -> Domain:
             if gpu:
                 break
     if gpu is None:
-        raise ValueError(
-            f"domain {domain.name}: cannot resolve GPU "
-            f"'{domain.gpu_uuid or domain.gpu_pci_bus_id}'"
-        )
+        raise ValueError(f"domain {domain.name}: cannot resolve GPU '{domain.gpu_uuid or domain.gpu_pci_bus_id}'")
     if not (gpu.uuid or gpu.pci_bus_id):
-        raise ValueError(
-            f"domain {domain.name}: resolved GPU has no stable identifier "
-            f"(UUID or PCI bus id) to persist"
-        )
+        raise ValueError(f"domain {domain.name}: resolved GPU has no stable identifier (UUID or PCI bus id) to persist")
 
     resolved_drives: List[DriveRef] = []
     for dr in domain.drives:
@@ -600,9 +723,7 @@ def resolve_domain_aliases(domain: Domain, inv: Inventory) -> Domain:
                 f"domain {domain.name}: resolved drive '{token}' has no stable "
                 f"identifier (serial or PCI bus id) to persist"
             )
-        resolved_drives.append(
-            DriveRef(serial=drive.serial or "", pci_bus_id=drive.pci_bus_id or "")
-        )
+        resolved_drives.append(DriveRef(serial=drive.serial or "", pci_bus_id=drive.pci_bus_id or ""))
 
     return Domain(
         name=domain.name,
@@ -651,9 +772,7 @@ def seed_config_from_resources(
         if g is None:
             raise ValueError(f"cannot resolve GPU '{t}'")
         if not (g.uuid or g.pci_bus_id):
-            raise ValueError(
-                f"GPU '{t}' has no stable identifier (UUID or PCI bus id) to persist"
-            )
+            raise ValueError(f"GPU '{t}' has no stable identifier (UUID or PCI bus id) to persist")
         resolved_gpus.append(g)
     resolved_drives = []
     for t in drive_tokens:
@@ -661,9 +780,7 @@ def seed_config_from_resources(
         if d is None:
             raise ValueError(f"cannot resolve drive '{t}'")
         if not (d.serial or d.pci_bus_id):
-            raise ValueError(
-                f"drive '{t}' has no stable identifier (serial or PCI bus id) to persist"
-            )
+            raise ValueError(f"drive '{t}' has no stable identifier (serial or PCI bus id) to persist")
         resolved_drives.append(d)
 
     # Distribute drives round-robin across the selected GPUs.
@@ -675,10 +792,7 @@ def seed_config_from_resources(
                 name=f"{g.alias}_domain",
                 gpu_uuid=g.uuid or "",
                 gpu_pci_bus_id=g.pci_bus_id or "",
-                drives=[
-                    DriveRef(serial=d.serial or "", pci_bus_id=d.pci_bus_id or "")
-                    for d in mine
-                ],
+                drives=[DriveRef(serial=d.serial or "", pci_bus_id=d.pci_bus_id or "") for d in mine],
             )
         )
     config.domains = domains
@@ -698,12 +812,17 @@ def add_domain(
 ) -> Config:
     """Add a domain (accepting aliases), writing STABLE identifiers.
 
-    Raises ``ValueError`` on an unresolved token or a duplicate domain name.
+    Raises ``ValueError`` on an unresolved token or a name validation refuses.
     """
     if not drive_tokens:
         raise ValueError("a domain requires at least one drive")
+    name_error = _domain_name_error(name)
+    if name_error:
+        raise ValueError(name_error)
     if any(d.name == name for d in config.domains):
         raise ValueError(f"domain name already exists: {name}")
+    if name in config.domain_groups:
+        raise ValueError(f"a domain_group is already named {name}; group and domain names must differ")
     raw = Domain(
         name=name,
         gpu_uuid=gpu_token,
@@ -713,13 +832,8 @@ def add_domain(
         socket_group=socket_group,
     )
     resolved = resolve_domain_aliases(raw, inv)
-    selected_drives = [
-        identity.resolve_drive(inv, dr.serial or dr.pci_bus_id)
-        for dr in resolved.drives
-    ]
-    selected_backends = {
-        drive.storage_backend or "kernel" for drive in selected_drives if drive is not None
-    }
+    selected_drives = [identity.resolve_drive(inv, dr.serial or dr.pci_bus_id) for dr in resolved.drives]
+    selected_backends = {drive.storage_backend or "kernel" for drive in selected_drives if drive is not None}
     if len(selected_backends) != 1:
         raise ValueError(
             "selected drives use different storage backends; choose either "
@@ -729,8 +843,9 @@ def add_domain(
     configured_backends = {d.storage_backend for d in config.domains}
     if configured_backends and selected_backend not in configured_backends:
         raise ValueError(
-            "config already uses the " + next(iter(configured_backends)) +
-            " backend; installed server packages are mutually exclusive"
+            "config already uses the "
+            + next(iter(configured_backends))
+            + " backend; installed server packages are mutually exclusive"
         )
     resolved.storage_backend = selected_backend
     config.domains.append(resolved)

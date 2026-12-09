@@ -12,9 +12,8 @@ from scadactl.backend import mps
 
 def _fake_pgrep(pids):
     def _run(cmd, **kw):
-        return subprocess.CompletedProcess(
-            cmd, 0 if pids else 1, stdout="\n".join(pids), stderr=""
-        )
+        return subprocess.CompletedProcess(cmd, 0 if pids else 1, stdout="\n".join(pids), stderr="")
+
     return _run
 
 

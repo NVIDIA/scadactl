@@ -53,9 +53,7 @@ def enumerate_gpus(warnings: Optional[List[str]] = None) -> List[GPU]:
     try:
         pynvml.nvmlInit()
     except Exception as exc:  # NVMLError when driver absent
-        raise NvmlUnavailable(
-            f"NVML init failed ({exc}); is the NVIDIA driver loaded?"
-        ) from exc
+        raise NvmlUnavailable(f"NVML init failed ({exc}); is the NVIDIA driver loaded?") from exc
 
     gpus: List[GPU] = []
     skipped: List[int] = []
@@ -134,9 +132,7 @@ def _nvml_pcie(pynvml, h) -> Optional[str]:
 # --------------------------------------------------------------------------- #
 def _run(cmd: List[str]) -> Optional[str]:
     try:
-        out = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=15, check=False
-        )
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False)
         if out.returncode != 0:
             return None
         return out.stdout
@@ -174,9 +170,7 @@ def enumerate_drives() -> List[Drive]:
     # Advisory mount/usage state (non-gating) so config authoring can flag
     # drives that would fail to bind. `apply` remains the real gate.
     for d in drives:
-        d.available, d.unavailable_reason = _drive_availability(
-            d.linux_device, d.driver
-        )
+        d.available, d.unavailable_reason = _drive_availability(d.linux_device, d.driver)
 
     identity.assign_drive_aliases(drives)
     return drives
@@ -215,9 +209,7 @@ def _merge_unvme_drives(drives: List[Drive]) -> None:
     seen_serial = {d.serial for d in drives if d.serial}
     seen_pci = {d.pci_bus_id for d in drives if d.pci_bus_id}
     for d in _drives_from_unvme():
-        if (d.serial and d.serial in seen_serial) or (
-            d.pci_bus_id and d.pci_bus_id in seen_pci
-        ):
+        if (d.serial and d.serial in seen_serial) or (d.pci_bus_id and d.pci_bus_id in seen_pci):
             continue
         drives.append(d)
 
@@ -563,6 +555,7 @@ def collect_inventory() -> Inventory:
     try:
         inv.drives = enumerate_drives()
         from shutil import which
+
         if which("nvme") is None:
             inv.warnings.append(
                 "nvme-cli not found; drive inventory came from sysfs (no lba/"
@@ -599,22 +592,70 @@ def render_inventory(inv: Inventory) -> str:
     """Render GPU and drive inventory tables."""
     lines: List[str] = []
     lines.append("GPUs")
-    lines.extend(display.render_table(
-        [("alias", 6), ("smi_index", 9), ("cuda_visible", 12), ("name", 18),
-         ("uuid", 20), ("pci_bus_id", 14), ("numa", 4), ("pcie", 8), ("notes", 12)],
-        [(g.alias, g.smi_index, g.smi_index, g.name, g.uuid, g.pci_bus_id,
-          g.numa, g.pcie, g.policy_label() or g.notes) for g in inv.gpus],
-    ))
+    lines.extend(
+        display.render_table(
+            [
+                ("alias", 6),
+                ("smi_index", 9),
+                ("cuda_visible", 12),
+                ("name", 18),
+                ("uuid", 20),
+                ("pci_bus_id", 14),
+                ("numa", 4),
+                ("pcie", 8),
+                ("notes", 12),
+            ],
+            [
+                (
+                    g.alias,
+                    g.smi_index,
+                    g.smi_index,
+                    g.name,
+                    g.uuid,
+                    g.pci_bus_id,
+                    g.numa,
+                    g.pcie,
+                    g.policy_label() or g.notes,
+                )
+                for g in inv.gpus
+            ],
+        )
+    )
     lines.append("")
     lines.append("Drives")
-    lines.extend(display.render_table(
-        [("alias", 6), ("linux_device", 14), ("serial", 12), ("model", 12),
-         ("size", 8), ("lba", 6), ("pci_bus_id", 14), ("pcie", 8),
-         ("driver", 9), ("backend", 7), ("status", 12)],
-        [(d.alias, d.linux_device, d.serial, d.model, d.size, d.lba_size,
-          d.pci_bus_id, d.pcie, d.driver, d.storage_backend, d.status_label())
-         for d in inv.drives],
-    ))
+    lines.extend(
+        display.render_table(
+            [
+                ("alias", 6),
+                ("linux_device", 14),
+                ("serial", 12),
+                ("model", 12),
+                ("size", 8),
+                ("lba", 6),
+                ("pci_bus_id", 14),
+                ("pcie", 8),
+                ("driver", 9),
+                ("backend", 7),
+                ("status", 12),
+            ],
+            [
+                (
+                    d.alias,
+                    d.linux_device,
+                    d.serial,
+                    d.model,
+                    d.size,
+                    d.lba_size,
+                    d.pci_bus_id,
+                    d.pcie,
+                    d.driver,
+                    d.storage_backend,
+                    d.status_label(),
+                )
+                for d in inv.drives
+            ],
+        )
+    )
     for w in inv.warnings:
         lines.append("")
         lines.append(f"warning: {w}")

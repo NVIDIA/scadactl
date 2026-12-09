@@ -28,7 +28,8 @@ def test_pci_for_multipath_namespace_uses_sole_physical_controller(monkeypatch):
         inv_mod.os.path,
         "realpath",
         lambda path: "/sys/devices/virtual/nvme-subsystem/nvme-subsys0/nvme0n2"
-        if path == "/sys/class/block/nvme0n2" else path,
+        if path == "/sys/class/block/nvme0n2"
+        else path,
     )
     monkeypatch.setattr(inv_mod.os, "listdir", lambda path: ["nvme0n2", "nvme32"])
     monkeypatch.setattr(
@@ -45,7 +46,8 @@ def test_pci_for_multipath_namespace_refuses_ambiguous_paths(monkeypatch):
         inv_mod.os.path,
         "realpath",
         lambda path: "/sys/devices/virtual/nvme-subsystem/nvme-subsys0/nvme0n2"
-        if path == "/sys/class/block/nvme0n2" else path,
+        if path == "/sys/class/block/nvme0n2"
+        else path,
     )
     monkeypatch.setattr(inv_mod.os, "listdir", lambda path: ["nvme32", "nvme33"])
     monkeypatch.setattr(
@@ -62,10 +64,19 @@ def test_pci_for_multipath_namespace_refuses_ambiguous_paths(monkeypatch):
 
 def test_enumerate_drives_includes_unvme_bound(monkeypatch):
     # `nvme list` only shows the boot drive (still on the nvme driver)...
-    nvme_json = json.dumps({"Devices": [{
-        "DevicePath": "/dev/nvme0n1", "SerialNumber": "BOOT", "ModelNumber": "OS",
-        "SectorSize": 512, "NameSpace": 1,
-    }]})
+    nvme_json = json.dumps(
+        {
+            "Devices": [
+                {
+                    "DevicePath": "/dev/nvme0n1",
+                    "SerialNumber": "BOOT",
+                    "ModelNumber": "OS",
+                    "SectorSize": 512,
+                    "NameSpace": 1,
+                }
+            ]
+        }
+    )
 
     def fake_run(cmd):
         if cmd[:2] == ["nvme", "list"]:
@@ -80,14 +91,12 @@ def test_enumerate_drives_includes_unvme_bound(monkeypatch):
     monkeypatch.setattr(inv_mod, "_driver_for_pci", lambda pci: "nvme")
 
     # ...while two data drives are bound to unvme (recovered from sysfs).
-    monkeypatch.setattr(inv_mod.identity, "list_unvme_sysfs_names",
-                        lambda: ["unvme1", "unvme2"])
+    monkeypatch.setattr(inv_mod.identity, "list_unvme_sysfs_names", lambda: ["unvme1", "unvme2"])
     sysfs = {
         "unvme1": {"serial": "S111", "model": "PM", "pci_bdf": "0006:06:00.0"},
         "unvme2": {"serial": "S222", "model": "PM", "pci_bdf": "0006:07:00.0"},
     }
-    monkeypatch.setattr(inv_mod.identity, "read_unvme_sysfs_identity",
-                        lambda name: sysfs.get(name))
+    monkeypatch.setattr(inv_mod.identity, "read_unvme_sysfs_identity", lambda name: sysfs.get(name))
 
     drives = inv_mod.enumerate_drives()
     by_serial = {d.serial: d for d in drives}
@@ -105,18 +114,33 @@ def test_enumerate_drives_includes_unvme_bound(monkeypatch):
 
 def test_merge_unvme_skips_already_listed(monkeypatch):
     # If a drive somehow appears in both, it's not duplicated.
-    monkeypatch.setattr(inv_mod, "_run",
-                        lambda cmd: json.dumps({"Devices": [{
-                            "DevicePath": "/dev/nvme1n1", "SerialNumber": "S111",
-                            "ModelNumber": "PM", "SectorSize": 512, "NameSpace": 1,
-                        }]}) if cmd[:2] == ["nvme", "list"] else None)
+    monkeypatch.setattr(
+        inv_mod,
+        "_run",
+        lambda cmd: json.dumps(
+            {
+                "Devices": [
+                    {
+                        "DevicePath": "/dev/nvme1n1",
+                        "SerialNumber": "S111",
+                        "ModelNumber": "PM",
+                        "SectorSize": 512,
+                        "NameSpace": 1,
+                    }
+                ]
+            }
+        )
+        if cmd[:2] == ["nvme", "list"]
+        else None,
+    )
     monkeypatch.setattr(inv_mod, "_pci_for_nvme_device", lambda dp: "0006:06:00.0")
     monkeypatch.setattr(inv_mod, "_pcie_for_pci", lambda pci: "gen4 x4")
     monkeypatch.setattr(inv_mod, "_driver_for_pci", lambda pci: "nvme")
     monkeypatch.setattr(inv_mod, "_drive_availability", lambda dev, drv: (True, None))
     monkeypatch.setattr(inv_mod.identity, "list_unvme_sysfs_names", lambda: ["unvme1"])
-    monkeypatch.setattr(inv_mod.identity, "read_unvme_sysfs_identity",
-                        lambda name: {"serial": "S111", "pci_bdf": "0006:06:00.0"})
+    monkeypatch.setattr(
+        inv_mod.identity, "read_unvme_sysfs_identity", lambda name: {"serial": "S111", "pci_bdf": "0006:06:00.0"}
+    )
     drives = inv_mod.enumerate_drives()
     assert [d.serial for d in drives] == ["S111"]
 
@@ -131,27 +155,50 @@ def test_availability_unvme_bound_is_in_use():
 
 
 def test_availability_free_drive(monkeypatch):
-    monkeypatch.setattr(inv_mod, "_run", _lsblk_only(json.dumps(
-        {"blockdevices": [{"name": "nvme5n1", "mountpoint": None, "fstype": None}]})))
+    monkeypatch.setattr(
+        inv_mod,
+        "_run",
+        _lsblk_only(json.dumps({"blockdevices": [{"name": "nvme5n1", "mountpoint": None, "fstype": None}]})),
+    )
     assert inv_mod._drive_availability("/dev/nvme5n1", "nvme") == (True, None)
 
 
 def test_availability_mounted_partition(monkeypatch):
-    monkeypatch.setattr(inv_mod, "_run", _lsblk_only(json.dumps({"blockdevices": [
-        {"name": "nvme5n1", "mountpoint": None, "fstype": None, "children": [
-            {"name": "nvme5n1p1", "mountpoint": "/data", "fstype": "ext4"}]}]})))
-    assert inv_mod._drive_availability("/dev/nvme5n1", "nvme") == (
-        False, "mounted at /data")
+    monkeypatch.setattr(
+        inv_mod,
+        "_run",
+        _lsblk_only(
+            json.dumps(
+                {
+                    "blockdevices": [
+                        {
+                            "name": "nvme5n1",
+                            "mountpoint": None,
+                            "fstype": None,
+                            "children": [{"name": "nvme5n1p1", "mountpoint": "/data", "fstype": "ext4"}],
+                        }
+                    ]
+                }
+            )
+        ),
+    )
+    assert inv_mod._drive_availability("/dev/nvme5n1", "nvme") == (False, "mounted at /data")
 
 
-@pytest.mark.parametrize("fstype,expected", [
-    ("linux_raid_member", "part of RAID array"),
-    ("LVM2_member", "part of LVM"),
-    ("swap", "swap device"),
-])
+@pytest.mark.parametrize(
+    "fstype,expected",
+    [
+        ("linux_raid_member", "part of RAID array"),
+        ("LVM2_member", "part of LVM"),
+        ("swap", "swap device"),
+    ],
+)
 def test_availability_in_use_fstypes(monkeypatch, fstype, expected):
-    monkeypatch.setattr(inv_mod, "_run", _lsblk_only(json.dumps({"blockdevices": [
-        {"name": "nvme5n1", "mountpoint": None, "fstype": fstype}]})))
+    monkeypatch.setattr(
+        inv_mod,
+        "_run",
+        _lsblk_only(json.dumps({"blockdevices": [{"name": "nvme5n1", "mountpoint": None, "fstype": fstype}]})),
+    )
     assert inv_mod._drive_availability("/dev/nvme5n1", "nvme") == (False, expected)
 
 
@@ -164,8 +211,7 @@ def test_availability_proc_fallback_when_lsblk_missing(monkeypatch):
         "/proc/mounts": "/dev/nvme5n1p2 /mnt/data ext4 rw 0 0\n",
     }
     monkeypatch.setattr(inv_mod, "_read_file", lambda p: reads.get(p))
-    assert inv_mod._drive_availability("/dev/nvme5n1", "nvme") == (
-        False, "mounted at /mnt/data")
+    assert inv_mod._drive_availability("/dev/nvme5n1", "nvme") == (False, "mounted at /mnt/data")
 
 
 def test_availability_label_formatting():
@@ -183,10 +229,16 @@ def test_availability_label_formatting():
 def test_unvme_capacity_populated(monkeypatch):
     # Driver-published sysfs identity includes the new size_bytes attribute.
     monkeypatch.setattr(inv_mod.identity, "list_unvme_sysfs_names", lambda: ["unvme1"])
-    monkeypatch.setattr(inv_mod.identity, "read_unvme_sysfs_identity", lambda name: {
-        "serial": "S111", "pci_bdf": "0006:06:00.0", "lba_size": "4096",
-        "size_bytes": "3200000000000",
-    })
+    monkeypatch.setattr(
+        inv_mod.identity,
+        "read_unvme_sysfs_identity",
+        lambda name: {
+            "serial": "S111",
+            "pci_bdf": "0006:06:00.0",
+            "lba_size": "4096",
+            "size_bytes": "3200000000000",
+        },
+    )
     monkeypatch.setattr(inv_mod, "_pcie_for_pci", lambda pci: "gen4 x4")
 
     drives = inv_mod._drives_from_unvme()
@@ -200,14 +252,12 @@ def test_unvme_capacity_populated(monkeypatch):
 def test_unvme_capacity_unknown_or_absent(monkeypatch):
     # "unknown" and a wholly absent attribute must both degrade to None,
     # never raise.
-    monkeypatch.setattr(inv_mod.identity, "list_unvme_sysfs_names",
-                        lambda: ["unvme1", "unvme2"])
+    monkeypatch.setattr(inv_mod.identity, "list_unvme_sysfs_names", lambda: ["unvme1", "unvme2"])
     sysfs = {
         "unvme1": {"serial": "S1", "pci_bdf": "0006:06:00.0", "size_bytes": "unknown"},
         "unvme2": {"serial": "S2", "pci_bdf": "0006:07:00.0"},
     }
-    monkeypatch.setattr(inv_mod.identity, "read_unvme_sysfs_identity",
-                        lambda name: sysfs.get(name))
+    monkeypatch.setattr(inv_mod.identity, "read_unvme_sysfs_identity", lambda name: sysfs.get(name))
     monkeypatch.setattr(inv_mod, "_pcie_for_pci", lambda pci: None)
 
     drives = inv_mod._drives_from_unvme()
@@ -219,8 +269,12 @@ def test_unvme_capacity_unknown_or_absent(monkeypatch):
 
 def test_drive_from_nvme_json_sets_size_bytes():
     dev = {
-        "DevicePath": "/dev/nvme0n1", "SerialNumber": "S1", "ModelNumber": "M1",
-        "SectorSize": 512, "NameSpace": 1, "PhysicalSize": 3200000000000,
+        "DevicePath": "/dev/nvme0n1",
+        "SerialNumber": "S1",
+        "ModelNumber": "M1",
+        "SectorSize": 512,
+        "NameSpace": 1,
+        "PhysicalSize": 3200000000000,
     }
     d = inv_mod._drive_from_nvme_json(dev)
     assert d.size_bytes == 3200000000000
@@ -235,14 +289,36 @@ def test_drive_from_nvme_json_missing_size_bytes():
 
 
 def test_render_inventory_includes_capacity_column():
-    inv = Inventory(drives=[
-        Drive(alias="nvme0", linux_device="/dev/nvme0n1", serial="S111", model="PM1735",
-              size="3.2TB", size_bytes=3200000000000, lba_size=4096, namespace=1,
-              pci_bus_id="0000:83:00.0", pcie="gen4 x4", driver="nvme"),
-        Drive(alias="nvme1", linux_device="/dev/unvme1", serial="S222", model="PM1735",
-              size=None, size_bytes=None, lba_size=4096, namespace=1,
-              pci_bus_id="0000:84:00.0", pcie="gen4 x4", driver="unvme"),
-    ])
+    inv = Inventory(
+        drives=[
+            Drive(
+                alias="nvme0",
+                linux_device="/dev/nvme0n1",
+                serial="S111",
+                model="PM1735",
+                size="3.2TB",
+                size_bytes=3200000000000,
+                lba_size=4096,
+                namespace=1,
+                pci_bus_id="0000:83:00.0",
+                pcie="gen4 x4",
+                driver="nvme",
+            ),
+            Drive(
+                alias="nvme1",
+                linux_device="/dev/unvme1",
+                serial="S222",
+                model="PM1735",
+                size=None,
+                size_bytes=None,
+                lba_size=4096,
+                namespace=1,
+                pci_bus_id="0000:84:00.0",
+                pcie="gen4 x4",
+                driver="unvme",
+            ),
+        ]
+    )
     out = inv_mod.render_inventory(inv)
     lines = out.splitlines()
     drives_idx = lines.index("Drives")
@@ -258,16 +334,26 @@ def test_render_inventory_wraps_long_values_without_shifting_columns():
     gpu_uuid = "GPU-" + "a" * 36
     inv = Inventory(
         gpus=[GPU(alias="gpu0", smi_index=0, uuid=gpu_uuid, pci_bus_id="0007:01:00.0", name="RTX PRO 6000 Blackwell")],
-        drives=[Drive(alias="nvme0", linux_device="/dev/nvme3n1", serial="LONG-SERIAL-123456789",
-                      model="KIOXIA very long model name", pci_bus_id="0007:02:00.0", driver="nvme")],
+        drives=[
+            Drive(
+                alias="nvme0",
+                linux_device="/dev/nvme3n1",
+                serial="LONG-SERIAL-123456789",
+                model="KIOXIA very long model name",
+                pci_bus_id="0007:02:00.0",
+                driver="nvme",
+            )
+        ],
     )
     lines = inv_mod.render_inventory(inv).splitlines()
     gpu_header = lines[lines.index("GPUs") + 1]
     gpu_row = lines[lines.index("GPUs") + 2]
     assert gpu_row[gpu_header.index("smi_index") :].startswith("0")
     assert gpu_row[gpu_header.index("pci_bus_id") :].startswith("0007:01:00.0")
-    assert gpu_uuid in "".join(line[gpu_header.index("uuid") : gpu_header.index("pci_bus_id")].strip()
-                               for line in lines[lines.index("GPUs") + 2 : lines.index("Drives") - 1])
+    assert gpu_uuid in "".join(
+        line[gpu_header.index("uuid") : gpu_header.index("pci_bus_id")].strip()
+        for line in lines[lines.index("GPUs") + 2 : lines.index("Drives") - 1]
+    )
     drive_header = lines[lines.index("Drives") + 1]
     drive_row = lines[lines.index("Drives") + 2]
     assert drive_row[drive_header.index("pci_bus_id") :].startswith("0007:02:00.0")
@@ -280,9 +366,16 @@ def test_drives_from_unvme_tolerates_unknown_numeric(monkeypatch):
     # abort the whole drive scan (regression for raw int()).
     monkeypatch.setattr(inv_mod.identity, "list_unvme_sysfs_names", lambda: ["unvme3"])
     monkeypatch.setattr(
-        inv_mod.identity, "read_unvme_sysfs_identity",
-        lambda name: {"serial": "S9", "pci_bdf": "0000:81:00.0", "model": "M",
-                      "lba_size": "unknown", "nsid": "unknown", "size_bytes": "unknown"},
+        inv_mod.identity,
+        "read_unvme_sysfs_identity",
+        lambda name: {
+            "serial": "S9",
+            "pci_bdf": "0000:81:00.0",
+            "model": "M",
+            "lba_size": "unknown",
+            "nsid": "unknown",
+            "size_bytes": "unknown",
+        },
     )
     monkeypatch.setattr(inv_mod, "_pcie_for_pci", lambda pci: None)
     drives = inv_mod._drives_from_unvme()

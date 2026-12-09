@@ -245,8 +245,10 @@ class ConfigWizard:
         rd = identity_mod.resolve_drive(self.inv, dr.serial or dr.pci_bus_id)
         drive = rd or dr
         linux_device = getattr(drive, "linux_device", None)
-        return os.path.basename(linux_device) if linux_device else (
-            getattr(drive, "alias", None) or dr.serial or dr.pci_bus_id
+        return (
+            os.path.basename(linux_device)
+            if linux_device
+            else (getattr(drive, "alias", None) or dr.serial or dr.pci_bus_id)
         )
 
     def _find_domain_by_gpu(self, token):
@@ -262,18 +264,18 @@ class ConfigWizard:
     def _print_gpu_table(self, gpus):
         print("Available GPUs:")
         for g in gpus:
-            print(f"  {g.alias:6} smi={str(g.smi_index):<3} "
-                  f"{(g.name or ''):24} {(g.pci_bus_id or ''):16} {g.policy_label()}")
+            print(
+                f"  {g.alias:6} smi={str(g.smi_index):<3} "
+                f"{(g.name or ''):24} {(g.pci_bus_id or ''):16} {g.policy_label()}"
+            )
         print()
 
     def _print_drive_table(self, drives, g):
         print("Unassigned NVMe (host device name; status is advisory; apply enforces):")
         for d in drives:
             name = self._drive_display_name(d)
-            print(f"  {name:12} {(d.pci_bus_id or ''):16} "
-                  f"{(d.model or ''):20} {(d.size or ''):8} {d.status_label()}")
-        print(f"  for GPU: {g.alias}, smi={g.smi_index}, "
-              f"{g.name or ''}, {g.pci_bus_id or ''}")
+            print(f"  {name:12} {(d.pci_bus_id or ''):16} {(d.model or ''):20} {(d.size or ''):8} {d.status_label()}")
+        print(f"  for GPU: {g.alias}, smi={g.smi_index}, {g.name or ''}, {g.pci_bus_id or ''}")
         print()
 
     def _print_domain_list(self):
@@ -296,9 +298,7 @@ class ConfigWizard:
                 print("  No unassigned drives remain.\n")
                 return None
             self._print_drive_table(avail, g)
-            raw = _prompt(
-                f"Select drives for {g.alias} (comma-separated device names, blank to cancel)", ""
-            )
+            raw = _prompt(f"Select drives for {g.alias} (comma-separated device names, blank to cancel)", "")
             if not raw:
                 return None
             tokens = [t.strip() for t in raw.split(",") if t.strip()]
@@ -314,8 +314,10 @@ class ConfigWizard:
                     ok = False
                     break
                 if d.available is not True:
-                    msg = (f"    WARNING: {self._drive_display_name(d)} is not available "
-                           f"({d.availability_label()}); selecting it anyway.")
+                    msg = (
+                        f"    WARNING: {self._drive_display_name(d)} is not available "
+                        f"({d.availability_label()}); selecting it anyway."
+                    )
                     if sys.stdout.isatty() and os.environ.get("NO_COLOR", "") == "":
                         msg = f"\033[33m{msg}\033[0m"
                     print(f"{msg}\n")
@@ -325,17 +327,15 @@ class ConfigWizard:
                 continue
             backends = {d.storage_backend or "kernel" for d in resolved}
             if len(backends) != 1:
-                print("    selected drives use different storage backends; "
-                      "choose drives for one backend only.\n")
+                print("    selected drives use different storage backends; choose drives for one backend only.\n")
                 continue
-            config_backends = {
-                d.storage_backend for d in self.config.domains
-                if d.name != exclude_domain
-            }
+            config_backends = {d.storage_backend for d in self.config.domains if d.name != exclude_domain}
             if config_backends and backends != config_backends:
-                print("    this config already uses the "
-                      f"{next(iter(config_backends))} backend; installed server "
-                      "packages are mutually exclusive.\n")
+                print(
+                    "    this config already uses the "
+                    f"{next(iter(config_backends))} backend; installed server "
+                    "packages are mutually exclusive.\n"
+                )
                 continue
             return resolved
 
@@ -351,21 +351,25 @@ class ConfigWizard:
     def _add_domain_for_gpu(self, g):
         drives = self._select_drives(g)
         if drives is None:
-            print(f"  No NVMe selected — returning to GPU selection; "
-                  f"no domain created for {g.alias}.\n")
+            print(f"  No NVMe selected — returning to GPU selection; no domain created for {g.alias}.\n")
             return
         name = f"{g.alias}_domain"
         try:
             config_mod.add_domain(
-                self.config, self.inv, name=name, gpu_token=g.alias,
+                self.config,
+                self.inv,
+                name=name,
+                gpu_token=g.alias,
                 drive_tokens=[d.alias for d in drives],
                 socket_group=self._socket_group(),
             )
         except ValueError as exc:
             print(f"  error: {exc}\n")
             return
-        print(f"  + {name} ({drives[0].storage_backend or 'kernel'}): {g.alias} + "
-              f"{', '.join(self._drive_display_name(d) for d in drives)}\n")
+        print(
+            f"  + {name} ({drives[0].storage_backend or 'kernel'}): {g.alias} + "
+            f"{', '.join(self._drive_display_name(d) for d in drives)}\n"
+        )
 
     def _domain_build_loop(self):
         """Pick a GPU, then its drives; repeat. Blank GPU finishes (with a
@@ -379,8 +383,7 @@ class ConfigWizard:
             tok = _prompt("Select GPU (alias, blank to finish)", "")
             if not tok:
                 if not self.config.domains:
-                    print("No domains defined yet — add at least one "
-                          "(or press Ctrl-C to cancel).\n")
+                    print("No domains defined yet — add at least one (or press Ctrl-C to cancel).\n")
                     continue
                 if _prompt_yes_no("Done defining domains?", default=True):
                     return
@@ -399,12 +402,8 @@ class ConfigWizard:
     # -- settings phases -------------------------------------------------- #
     def _all_group(self):
         if len(self.config.domains) >= 2:
-            if _prompt_yes_no(
-                "Create an 'all' group containing every domain?", default=True
-            ):
-                self.config.domain_groups["all"] = [
-                    d.name for d in self.config.domains
-                ]
+            if _prompt_yes_no("Create an 'all' group containing every domain?", default=True):
+                self.config.domain_groups["all"] = [d.name for d in self.config.domains]
             else:
                 self.config.domain_groups.pop("all", None)
         else:
@@ -459,15 +458,10 @@ class ConfigWizard:
         """Keep an existing 'all' group consistent with the current domains."""
         if "all" in self.config.domain_groups:
             if len(self.config.domains) >= 2:
-                self.config.domain_groups["all"] = [
-                    d.name for d in self.config.domains
-                ]
+                self.config.domain_groups["all"] = [d.name for d in self.config.domains]
             else:
                 self.config.domain_groups.pop("all", None)
-        if (
-            self.config.profiler_endpoint_mode == PROFILER_ENDPOINT_MODE_LEGACY_NSYS
-            and len(self.config.domains) != 1
-        ):
+        if self.config.profiler_endpoint_mode == PROFILER_ENDPOINT_MODE_LEGACY_NSYS and len(self.config.domains) != 1:
             if _prompt_yes_no(
                 "Nsight legacy compatibility permits one domain. Switch to managed endpoints?",
                 default=True,
@@ -487,8 +481,7 @@ class ConfigWizard:
             for dr in d.drives:
                 rd = identity_mod.resolve_drive(self.inv, dr.serial or dr.pci_bus_id)
                 if rd:
-                    print(f"  NVME: {self._drive_display_name(rd)}, "
-                          f"{rd.model or ''}, {rd.pci_bus_id or ''}")
+                    print(f"  NVME: {self._drive_display_name(rd)}, {rd.model or ''}, {rd.pci_bus_id or ''}")
                 else:
                     print(f"  NVME: {dr.serial or ''}, , {dr.pci_bus_id or ''}")
         print()
@@ -505,9 +498,7 @@ class ConfigWizard:
         self._sync_all_group()
         self._print_summary()
         # Non-blocking validation warnings (resource-in-use etc. don't block).
-        res = config_mod.validate_config(
-            self.config, inventory=self.inv, registry=registry_mod.read_registry()
-        )
+        res = config_mod.validate_config(self.config, inventory=self.inv, registry=registry_mod.read_registry())
         for w in res.warnings:
             print(f"  warning: {w}")
         if res.errors:
@@ -561,15 +552,23 @@ class ConfigWizard:
         if drives is None:
             print(f"  no change made to {dom.name}.")
             return
-        self.config.domains = [d for d in self.config.domains if d.name != dom.name]
-        config_mod.add_domain(
-            self.config, self.inv, name=dom.name, gpu_token=g.alias,
-            drive_tokens=[d.alias for d in drives],
-            socket_group=self._socket_group(dom.socket_group),
-            server_env=dom.server_env,
-        )
-        print(f"  updated {dom.name}: {g.alias} + "
-              f"{', '.join(self._drive_display_name(d) for d in drives)}")
+        domains = self.config.domains
+        self.config.domains = [d for d in domains if d.name != dom.name]
+        try:
+            config_mod.add_domain(
+                self.config,
+                self.inv,
+                name=dom.name,
+                gpu_token=g.alias,
+                drive_tokens=[d.alias for d in drives],
+                socket_group=self._socket_group(dom.socket_group),
+                server_env=dom.server_env,
+            )
+        except ValueError as exc:  # e.g. a name from a config written before the name rules
+            self.config.domains = domains
+            print(f"  error: {exc}; no change made to {dom.name}.")
+            return
+        print(f"  updated {dom.name}: {g.alias} + {', '.join(self._drive_display_name(d) for d in drives)}")
 
     def _remove_domains(self):
         while self.config.domains:
@@ -581,8 +580,6 @@ class ConfigWizard:
             if dom is None:
                 print(f"  no domain found for GPU '{tok}'.")
                 continue
-            self.config.domains = [
-                d for d in self.config.domains if d.name != dom.name
-            ]
+            self.config.domains = [d for d in self.config.domains if d.name != dom.name]
             print(f"  removed {dom.name}")
         print("  no domains remain.")

@@ -181,6 +181,26 @@ def test_wizard_group_create_edit_and_summary(inventory, monkeypatch, capsys):
     assert "Socket group: users" in capsys.readouterr().out
 
 
+def test_wizard_modify_keeps_a_domain_whose_name_is_refused(inventory, monkeypatch, capsys):
+    # A config written before the name rules: modifying the domain must not lose it.
+    w = wizard.ConfigWizard(inventory, "qa")
+    monkeypatch.setattr(w, "_select_drives", lambda *a, **kw: [inventory.drives[1]])
+    answers = iter(["gpu0", "-"])  # the domain's GPU, then its socket group (root only)
+    monkeypatch.setattr(wizard, "_prompt", lambda *a, **kw: next(answers))
+    legacy = Domain(
+        name="gpu0 domain",
+        gpu_uuid="GPU-1111",
+        gpu_pci_bus_id="0000:81:00.0",
+        drives=[DriveRef(serial="S111", pci_bus_id="0000:83:00.0")],
+    )
+    w.config.domains = [legacy]
+
+    w._modify_domain()
+
+    assert w.config.domains == [legacy]
+    assert "error: invalid domain name 'gpu0 domain'" in capsys.readouterr().out
+
+
 def test_wizard_multiuser_prompt_and_disable(inventory, monkeypatch):
     w = wizard.ConfigWizard(inventory, "qa")
     answers = iter([True, True, False])

@@ -20,4 +20,4 @@ from scadactl.models import (
 
 __all__ = ["CONFIG_SCHEMA_VERSION", "REGISTRY_SCHEMA_VERSION", "__version__"]
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"

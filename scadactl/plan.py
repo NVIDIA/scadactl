@@ -13,9 +13,9 @@ host changes). It never mutates host state.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Union
 
-from scadactl import identity, registry as registry_mod
+from scadactl import config as config_mod, identity, registry as registry_mod
 from scadactl.models import Inventory, Config, Registry
 from scadactl.models import PROFILER_ENDPOINT_MODE_LEGACY_NSYS
 
@@ -81,23 +81,25 @@ class Plan:
 
 
 def compute_plan(
-    config: Config,
+    config: Union[Config, config_mod.DomainSelection],
     inventory: Optional[Inventory] = None,
     registry: Optional[Registry] = None,
 ) -> Plan:
-    """Compute the plan for applying ``config``.
+    """Compute the plan for applying ``config`` (or only a selection's domains).
 
     Resolves the host CUDA index from the GPU UUID via inventory (NVML index ==
     CUDA ordinal under ``CUDA_DEVICE_ORDER=PCI_BUS_ID``). When inventory is
     unavailable the host index is left ``None`` (resolved at apply time).
     """
     registry = registry or Registry.empty()
-    plan = Plan(config_name=config.name)
+    sel = config_mod.as_selection(config)
+    plan = Plan(config_name=sel.config.name)
 
     # Existing domain names already owned by this config (reapply -> replace).
-    existing_for_config = {
-        d.name for d in registry.domains if d.config == config.name
-    }
+    existing_for_config = {d.name for d in registry.domains if d.config == sel.config.name}
+    # Domains this config previously owned but no longer defines -> removed.
+    plan.removed_domains = sorted(existing_for_config - {d.name for d in sel.config.domains})
+    config = sel.scoped
 
     gpu_alias_by_uuid: Dict[str, str] = {}
     topo_by_pci: Dict[str, str] = {}
@@ -139,9 +141,7 @@ def compute_plan(
             gpu_pci_bus_id=dom.gpu_pci_bus_id,
             storage_backend=dom.storage_backend,
             host_cuda_visible_devices=host_cvd,
-            drives=[
-                {"serial": dr.serial, "pci_bus_id": dr.pci_bus_id} for dr in dom.drives
-            ],
+            drives=[{"serial": dr.serial, "pci_bus_id": dr.pci_bus_id} for dr in dom.drives],
             topology=topology,
             socket=socket,
             profiler_socket=profiler_socket,
@@ -156,23 +156,16 @@ def compute_plan(
         if dom.drives and dom.storage_backend == "kernel":
             needs_kernel_bind = True
 
-    # Domains this config previously owned but no longer defines -> removed.
-    desired_names = {d.name for d in config.domains}
-    plan.removed_domains = sorted(existing_for_config - desired_names)
-
     # Summarize the requested host changes.
     if needs_kernel_bind:
         plan.host_changes.append("bind selected drives to UNVMe if needed")
     if config.mps_enabled:
         plan.host_changes.append("start MPS if needed")
     n = len(config.domains)
-    plan.host_changes.append(
-        f"start {n} scada-swap-domain process" + ("es" if n != 1 else "")
-    )
+    plan.host_changes.append(f"start {n} scada-swap-domain process" + ("es" if n != 1 else ""))
     if plan.removed_domains:
         plan.host_changes.append(
-            f"stop {len(plan.removed_domains)} removed domain(s): "
-            + ", ".join(plan.removed_domains)
+            f"stop {len(plan.removed_domains)} removed domain(s): " + ", ".join(plan.removed_domains)
         )
     plan.host_changes.append(f"publish {registry_mod.registry_path()}")
     return plan
@@ -193,9 +186,7 @@ def render_plan(plan: Plan) -> str:
     lines.append("")
     lines.append("Domains to run:")
     for d in plan.domains:
-        gpu_label = "/".join(
-            x for x in (d.gpu_alias, d.gpu_uuid, d.gpu_pci_bus_id) if x
-        )
+        gpu_label = "/".join(x for x in (d.gpu_alias, d.gpu_uuid, d.gpu_pci_bus_id) if x)
         lines.append(f"  {d.name}")
         lines.append(f"    GPU: {gpu_label}")
         lines.append(f"    Storage backend: {d.storage_backend}")

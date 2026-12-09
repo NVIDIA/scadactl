@@ -94,6 +94,21 @@ shellcheck scripts/manage-scada-domains
 python3 -m build
 ```
 
+To run lint and coverage checks locally, install the development and lint extras:
+
+```sh
+python3 -m pip install -e '.[dev,lint]'
+ruff check .
+ruff format --check .
+codespell scadactl tests scripts
+yamllint .yamllint.yml .github/ISSUE_TEMPLATE
+python3 -m pytest -q --cov=scadactl tests
+```
+
+Use the existing NVIDIA copyright and Apache-2.0 SPDX headers for new NVIDIA
+source files. Verify that the source distribution and wheel both include
+`LICENSE` and `THIRD_PARTY_NOTICES.md`.
+
 The Python tests do not require a GPU or root. Tests that mutate GPU, NVMe,
 driver, MPS, or domain state require a dedicated, explicitly provisioned host.
 Never run device-changing tests against a boot or data-bearing controller.

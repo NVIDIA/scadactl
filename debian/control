@@ -21,6 +21,7 @@ Depends:
  util-linux,
  ${misc:Depends},
 Recommends:
+ fio,
  nvme-cli,
  python3-pynvml,
 Description: control plane for SCADA GPU and NVMe domains

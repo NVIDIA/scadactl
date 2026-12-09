@@ -172,7 +172,9 @@ class DriveRef:
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "DriveRef":
-        return cls(serial=str(d.get("serial", "")), pci_bus_id=str(d.get("pci_bus_id", "")))
+        # A YAML null (e.g. a bare ``pci_bus_id:``) means absent, not the string "None".
+        serial, pci = d.get("serial"), d.get("pci_bus_id")
+        return cls(serial="" if serial is None else str(serial), pci_bus_id="" if pci is None else str(pci))
 
 
 @dataclass
@@ -203,10 +205,12 @@ class Domain:
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "Domain":
+        # As for DriveRef: a YAML null id means absent, not the string "None".
+        uuid, pci = d.get("gpu_uuid"), d.get("gpu_pci_bus_id")
         return cls(
             name=str(d.get("name", "")),
-            gpu_uuid=str(d.get("gpu_uuid", "")),
-            gpu_pci_bus_id=str(d.get("gpu_pci_bus_id", "")),
+            gpu_uuid="" if uuid is None else str(uuid),
+            gpu_pci_bus_id="" if pci is None else str(pci),
             storage_backend=str(d.get("storage_backend", "kernel")),
             drives=[DriveRef.from_dict(x) for x in (d.get("drives") or [])],
             server_env={k: str(v) for k, v in (d.get("server_env") or {}).items()},
@@ -230,7 +234,7 @@ class Config:
     server_env: Dict[str, str] = field(default_factory=dict)  # global defaults
     domains: List[Domain] = field(default_factory=list)
     domain_groups: Dict[str, List[str]] = field(default_factory=dict)
-    created: Optional[str] = None   # ISO-ish timestamp; set by init
+    created: Optional[str] = None  # ISO-ish timestamp; set by init
     modified: Optional[str] = None  # ISO-ish timestamp; bumped by edit
     schema_version: int = CONFIG_SCHEMA_VERSION
     mps_multiuser: bool = False
@@ -264,9 +268,7 @@ class Config:
             profiler_endpoint_mode=str(profiler.get("endpoint_mode", PROFILER_ENDPOINT_MODE_MANAGED)),
             server_env={k: str(v) for k, v in (d.get("server_env") or {}).items()},
             domains=[Domain.from_dict(x) for x in (d.get("domains") or [])],
-            domain_groups={
-                k: list(v) for k, v in (d.get("domain_groups") or {}).items()
-            },
+            domain_groups={k: list(v) for k, v in (d.get("domain_groups") or {}).items()},
             created=(str(d["created"]) if d.get("created") else None),
             modified=(str(d["modified"]) if d.get("modified") else None),
             schema_version=int(d.get("schema_version", CONFIG_SCHEMA_VERSION)),
@@ -366,9 +368,7 @@ class RegistryDomain:
             socket=str(d.get("socket", "")),
             socket_group=d.get("socket_group"),
             profiler_socket=str(d.get("profiler_socket", "")),
-            profiler_endpoint_mode=str(
-                d.get("profiler_endpoint_mode", PROFILER_ENDPOINT_MODE_MANAGED)
-            ),
+            profiler_endpoint_mode=str(d.get("profiler_endpoint_mode", PROFILER_ENDPOINT_MODE_MANAGED)),
             storage_backend=str(d.get("storage_backend", "kernel")),
             server_env={k: str(v) for k, v in (d.get("server_env") or {}).items()},
             drives=[RegistryDrive.from_dict(x) for x in (d.get("drives") or [])],
@@ -401,9 +401,7 @@ class ConfigEntry:
         return cls(
             name=str(d.get("name", "")),
             domains=list(d.get("domains") or []),
-            domain_groups={
-                k: list(v) for k, v in (d.get("domain_groups") or {}).items()
-            },
+            domain_groups={k: list(v) for k, v in (d.get("domain_groups") or {}).items()},
             mps_enabled=bool(d.get("mps", False)),
             mps_multiuser=bool(d.get("mps_multiuser", False)),
         )
@@ -493,9 +491,7 @@ class Policy:
     drive_allow: List[PolicyEntry] = field(default_factory=list)
 
     def is_empty(self) -> bool:
-        return not (
-            self.gpu_block or self.gpu_allow or self.drive_block or self.drive_allow
-        )
+        return not (self.gpu_block or self.gpu_allow or self.drive_block or self.drive_allow)
 
     def to_dict(self) -> Dict[str, Any]:
         return {

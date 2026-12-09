@@ -14,8 +14,7 @@ Contract:
 * **Readers** are lock-free; at worst they see the old or new complete file,
   never partial JSON.
 
-The runtime directory is configurable via ``SCADA_RUNTIME_DIR`` (default
-``/var/run/scada``) so tests can point it at a temp dir without root.
+The runtime directory is ``/var/run/scada``.
 """
 
 from __future__ import annotations
@@ -23,7 +22,7 @@ from __future__ import annotations
 import json
 import os
 from contextlib import contextmanager
-from typing import Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from scadactl.models import (
     Registry,
@@ -39,8 +38,8 @@ HOST_LOCK_FILENAME = "host.lock"
 
 
 def runtime_dir() -> str:
-    """Return the runtime directory, honoring ``SCADA_RUNTIME_DIR``."""
-    return os.environ.get("SCADA_RUNTIME_DIR", DEFAULT_RUNTIME_DIR)
+    """Return the directory shared by managed sockets, the registry, and locks."""
+    return DEFAULT_RUNTIME_DIR
 
 
 def registry_path() -> str:
@@ -126,10 +125,10 @@ def host_lock() -> Iterator[None]:
     """Serialize whole privileged host operations (apply/stop) on ``host.lock``.
 
     A single coarse mutex -- distinct from the registry writer lock -- held for
-    an operation's entire ``validate -> reclaim/bind/MPS/launch -> publish`` (or
+    an operation's entire ``validate -> bind/MPS/launch -> publish`` (or
     teardown) span, so two concurrent applies cannot both observe a resource as
     free and race on it (e.g. the loser's rollback unbinding a drive the winner
-    now uses, or one apply reclaiming a drive the other just bound). It is a
+    now uses, or one apply adopting a drive the other just bound). It is a
     *separate* lock file from ``registry.lock`` on purpose: an apply holds this
     lock and still calls ``update_registry`` (which takes the writer lock) to
     publish, and re-locking one flock file from the same process would deadlock.
@@ -192,14 +191,17 @@ def update_registry(mutate: Callable[[Registry], Registry]) -> Registry:
 # --------------------------------------------------------------------------- #
 # Reconcile semantics
 # --------------------------------------------------------------------------- #
-def _conflicting_domain_names(
-    existing: Registry, config_name: str, new_domains: List[RegistryDomain]
-) -> List[str]:
+def _conflicting_domain_names(existing: Registry, config_name: str, new_domains: List[RegistryDomain]) -> List[str]:
     """Names that already belong to a *different* config (hard conflict)."""
-    owned_by_other = {
-        d.name: d.config for d in existing.domains if d.config != config_name
-    }
+    owned_by_other = {d.name: d.config for d in existing.domains if d.config != config_name}
     return [d.name for d in new_domains if d.name in owned_by_other]
+
+
+def groups_of(groups: Dict[str, List[str]], names: Iterable[str]) -> Dict[str, List[str]]:
+    """``groups`` with only the members in ``names``, in group order, dropping a group left with none."""
+    wanted = set(names)
+    kept = {g: [m for m in members if m in wanted] for g, members in groups.items()}
+    return {g: members for g, members in kept.items() if members}
 
 
 def reconcile_add_config(
@@ -214,25 +216,25 @@ def reconcile_add_config(
 
     * Domains owned by *other* configs are preserved untouched.
     * Any prior entries for ``config_name`` are replaced wholesale (reapply).
+      Groups are trimmed to ``new_domains`` (see :func:`groups_of`).
     * Raises ``ValueError`` if a new domain name collides with one owned by a
       different active config (domain names are globally unique).
     """
     conflicts = _conflicting_domain_names(existing, config_name, new_domains)
     if conflicts:
-        raise ValueError(
-            f"domain name(s) already owned by another config: {', '.join(sorted(set(conflicts)))}"
-        )
+        raise ValueError(f"domain name(s) already owned by another config: {', '.join(sorted(set(conflicts)))}")
 
     # Keep everything not owned by this config; drop this config's old entries.
     kept = [d for d in existing.domains if d.config != config_name]
     domains = kept + list(new_domains)
 
+    names = [d.name for d in new_domains]
     configs = [p for p in existing.configs if p.name != config_name]
     configs.append(
         ConfigEntry(
             name=config_name,
-            domains=[d.name for d in new_domains],
-            domain_groups={k: list(v) for k, v in (domain_groups or {}).items()},
+            domains=names,
+            domain_groups=groups_of(domain_groups or {}, names),
             mps_enabled=mps_enabled,
             mps_multiuser=mps_multiuser,
         )
@@ -267,9 +269,7 @@ def reconcile_remove_all(existing: Registry) -> Registry:
     return Registry(socket_dir=existing.socket_dir)
 
 
-def reconcile_remove_domains(
-    existing: Registry, removed: List[Tuple[str, str]]
-) -> Registry:
+def reconcile_remove_domains(existing: Registry, removed: List[Tuple[str, str]]) -> Registry:
     """Remove specific ``(config, domain)`` pairs, keeping everything else.
 
     Domains not listed are preserved untouched. Each config entry's domain list
@@ -294,10 +294,7 @@ def reconcile_remove_domains(
             ConfigEntry(
                 name=c.name,
                 domains=[n for n in c.domains if n in names],
-                domain_groups={
-                    g: [m for m in members if m in names]
-                    for g, members in c.domain_groups.items()
-                },
+                domain_groups=groups_of(c.domain_groups, names),
                 # Preserve the original MPS flag: a partial stop must not silently
                 # clear it, or a later `stop --all` would skip stopping the daemon.
                 mps_enabled=c.mps_enabled,

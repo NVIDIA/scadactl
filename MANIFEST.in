@@ -17,6 +17,9 @@ recursive-include debian *
 
 # Exclude publication tooling from distribution packages.
 exclude .gitlab-ci.yml
+prune .gitlab
+exclude .codespellrc
+exclude .yamllint.yml
 exclude github-export.toml
 prune tools
 exclude docs/github-export.md

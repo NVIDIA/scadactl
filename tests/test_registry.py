@@ -65,6 +65,20 @@ def test_reconcile_add_config(runtime_dir):
     assert r1.configs[0].domains == ["d1"]
 
 
+def test_reconcile_add_config_keeps_only_recorded_group_members(runtime_dir):
+    # `apply --domains d1` records d1 only: its groups must not name d2, which no
+    # client could select, and a group of d2 alone is dropped rather than left empty.
+    r = reg_mod.reconcile_add_config(
+        Registry(), "p1", [_domain("d1", "p1")], domain_groups={"g": ["d1", "d2"], "solo2": ["d2"]}
+    )
+    assert r.configs[0].domain_groups == {"g": ["d1"]}
+
+
+def test_groups_of_keeps_group_order():
+    groups = {"g": ["d2", "d0", "d1"], "solo": ["d3"]}
+    assert reg_mod.groups_of(groups, iter(["d0", "d1", "d2"])) == {"g": ["d2", "d0", "d1"]}
+
+
 def test_reconcile_add_second_config_nonconflicting(runtime_dir):
     base = reg_mod.reconcile_add_config(Registry(), "p1", [_domain("d1", "p1")])
     r2 = reg_mod.reconcile_add_config(base, "p2", [_domain("d2", "p2", gpu="GPU-2222")])
@@ -111,9 +125,7 @@ def test_reconcile_remove_domains_partial(runtime_dir):
         [_domain("d1", "a"), _domain("d2", "a")],
         domain_groups={"g1": ["d1", "d2"]},
     )
-    base = reg_mod.reconcile_add_config(
-        base, "b", [_domain("d3", "b", gpu="GPU-2222")]
-    )
+    base = reg_mod.reconcile_add_config(base, "b", [_domain("d3", "b", gpu="GPU-2222")])
 
     r = reg_mod.reconcile_remove_domains(base, [("a", "d1")])
 
@@ -124,6 +136,19 @@ def test_reconcile_remove_domains_partial(runtime_dir):
     b_entry = next(c for c in r.configs if c.name == "b")
     assert b_entry.domains == ["d3"]
     assert set(r.active_configs) == {"a", "b"}
+
+
+def test_reconcile_remove_domains_drops_an_emptied_group(runtime_dir):
+    base = reg_mod.reconcile_add_config(
+        Registry(),
+        "a",
+        [_domain("d1", "a"), _domain("d2", "a", gpu="GPU-2222")],
+        domain_groups={"g1": ["d1", "d2"], "solo1": ["d1"]},
+    )
+
+    r = reg_mod.reconcile_remove_domains(base, [("a", "d1")])
+
+    assert r.configs[0].domain_groups == {"g1": ["d2"]}
 
 
 def test_reconcile_remove_domains_preserves_mps_flag(runtime_dir):
@@ -145,12 +170,8 @@ def test_reconcile_remove_domains_preserves_mps_flag(runtime_dir):
 
 
 def test_reconcile_remove_domains_drops_emptied_config(runtime_dir):
-    base = reg_mod.reconcile_add_config(
-        Registry(), "a", [_domain("d1", "a"), _domain("d2", "a")]
-    )
-    base = reg_mod.reconcile_add_config(
-        base, "b", [_domain("d3", "b", gpu="GPU-2222")]
-    )
+    base = reg_mod.reconcile_add_config(Registry(), "a", [_domain("d1", "a"), _domain("d2", "a")])
+    base = reg_mod.reconcile_add_config(base, "b", [_domain("d3", "b", gpu="GPU-2222")])
 
     r = reg_mod.reconcile_remove_domains(base, [("a", "d1"), ("a", "d2")])
 
@@ -247,20 +268,19 @@ def test_update_registry_merges_against_latest_on_disk(runtime_dir):
 
     def _dom(name, cfg):
         return RegistryDomain(
-            name=name, config=cfg, gpu_uuid=f"GPU-{name}",
-            gpu_pci_bus_id="0000:81:00.0", host_cuda_visible_devices="0",
+            name=name,
+            config=cfg,
+            gpu_uuid=f"GPU-{name}",
+            gpu_pci_bus_id="0000:81:00.0",
+            host_cuda_visible_devices="0",
             socket=f"/run/{name}",
         )
 
     # Writer 1 commits config "A".
-    reg_mod.write_registry(
-        reg_mod.reconcile_add_config(Registry.empty(), "A", [_dom("da", "A")])
-    )
+    reg_mod.write_registry(reg_mod.reconcile_add_config(Registry.empty(), "A", [_dom("da", "A")]))
     # Writer 2's mutator receives the freshest on-disk state (which has A), not
     # an empty snapshot it might have read earlier -- so it adds B onto {A}.
-    result = reg_mod.update_registry(
-        lambda cur: reg_mod.reconcile_add_config(cur, "B", [_dom("db", "B")])
-    )
+    result = reg_mod.update_registry(lambda cur: reg_mod.reconcile_add_config(cur, "B", [_dom("db", "B")]))
     got = {(d.config, d.name) for d in result.domains}
     assert got == {("A", "da"), ("B", "db")}
     disk = {(d.config, d.name) for d in reg_mod.read_registry().domains}
@@ -270,9 +290,7 @@ def test_update_registry_merges_against_latest_on_disk(runtime_dir):
 def test_config_entry_mps_flag_roundtrips(runtime_dir):
     # The MPS request is recorded per config so stop_all knows whether to quit
     # the host-global daemon; it must survive a write/read roundtrip.
-    reg = reg_mod.reconcile_add_config(
-        Registry(), "p", [_domain("d1", "p")], mps_enabled=True
-    )
+    reg = reg_mod.reconcile_add_config(Registry(), "p", [_domain("d1", "p")], mps_enabled=True)
     reg_mod.write_registry(reg)
     entry = next(c for c in reg_mod.read_registry().configs if c.name == "p")
     assert entry.mps_enabled is True

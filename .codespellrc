@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[codespell]
+ignore-words-list = aer,fpr,crate,nd,ot,te,fo,ue,nin,uint,inout,unexpect,padd
+skip = *.po,*.lock,*.min.js,*.min.css

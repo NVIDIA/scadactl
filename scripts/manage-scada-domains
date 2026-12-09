@@ -420,14 +420,14 @@ cmd_launch() {
       read -r -a DEV_ARR <<<"${GPU_DEVLIST[$_g]}"
       for _d in "${DEV_ARR[@]}"; do
         if fuser -s "$_d" 2>/dev/null; then
-        {
-          echo "error: ${SCRIPT_TAG} launch: device ${_d} (GPU ${_g}) is already in use."
-          echo "error: ${SCRIPT_TAG} Only one scada-swap-domain may use a GPU's unvme devices at a time; a second launch on the same GPU is not allowed."
-          echo "error: ${SCRIPT_TAG} Stop the existing domain first, then retry, e.g.:"
-          echo "error: ${SCRIPT_TAG}   sudo $0 stop --log-dir ${LOG_RESOLVED}"
-          echo "error: ${SCRIPT_TAG} Inspect who holds the device: fuser -v ${_d}"
-        } >&2
-        exit 1
+          {
+            echo "error: ${SCRIPT_TAG} launch: device ${_d} (GPU ${_g}) is already in use."
+            echo "error: ${SCRIPT_TAG} Only one scada-swap-domain may use a GPU's unvme devices at a time; a second launch on the same GPU is not allowed."
+            echo "error: ${SCRIPT_TAG} Stop the existing domain first, then retry, e.g.:"
+            echo "error: ${SCRIPT_TAG}   sudo $0 stop --log-dir ${LOG_RESOLVED}"
+            echo "error: ${SCRIPT_TAG} Inspect who holds the device: fuser -v ${_d}"
+          } >&2
+          exit 1
         fi
       done
       log_step "[preflight] GPU ${_g}: devices free (${DEV_ARR[*]})"

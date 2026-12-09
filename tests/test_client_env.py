@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import pytest
 
-from scadactl import client as client_mod
+from scadactl import client as client_mod, registry as registry_mod
 from scadactl.models import ConfigEntry, Registry, RegistryDomain
 
 
@@ -17,14 +17,20 @@ def _reg():
         socket_dir="/var/run/scada",
         domains=[
             RegistryDomain(
-                name="gpu0_domain", config="p", gpu_alias="gpu0",
-                gpu_uuid="GPU-1111", gpu_pci_bus_id="0000:81:00.0",
+                name="gpu0_domain",
+                config="p",
+                gpu_alias="gpu0",
+                gpu_uuid="GPU-1111",
+                gpu_pci_bus_id="0000:81:00.0",
                 host_cuda_visible_devices="0",
                 socket="/var/run/scada/scadad.swap.gpu0.sock",
             ),
             RegistryDomain(
-                name="gpu2_domain", config="p", gpu_alias="gpu2",
-                gpu_uuid="GPU-3333", gpu_pci_bus_id="0000:c1:00.0",
+                name="gpu2_domain",
+                config="p",
+                gpu_alias="gpu2",
+                gpu_uuid="GPU-3333",
+                gpu_pci_bus_id="0000:c1:00.0",
                 host_cuda_visible_devices="2",
                 socket="/var/run/scada/scadad.swap.gpu2.sock",
             ),
@@ -47,14 +53,21 @@ def test_map_domain_to_ordinal_by_uuid():
 
 
 def test_map_domain_to_ordinal_by_pci_fallback():
-    d = RegistryDomain(name="x", config="p", gpu_uuid="", gpu_pci_bus_id="0000:81:00.0",
-                       host_cuda_visible_devices="", socket="")
+    d = RegistryDomain(
+        name="x", config="p", gpu_uuid="", gpu_pci_bus_id="0000:81:00.0", host_cuda_visible_devices="", socket=""
+    )
     assert client_mod.map_domain_to_ordinal(d, _visible()) == 1
 
 
 def test_map_domain_not_visible():
-    d = RegistryDomain(name="x", config="p", gpu_uuid="GPU-9999", gpu_pci_bus_id="0000:ff:00.0",
-                       host_cuda_visible_devices="", socket="")
+    d = RegistryDomain(
+        name="x",
+        config="p",
+        gpu_uuid="GPU-9999",
+        gpu_pci_bus_id="0000:ff:00.0",
+        host_cuda_visible_devices="",
+        socket="",
+    )
     assert client_mod.map_domain_to_ordinal(d, _visible()) is None
 
 
@@ -90,9 +103,14 @@ def test_env_json_domain_count():
 def test_compute_env_raises_when_not_visible():
     reg = _reg()
     reg.domains.append(
-        RegistryDomain(name="gpu3_domain", config="p", gpu_uuid="GPU-4444",
-                       gpu_pci_bus_id="0000:c2:00.0", host_cuda_visible_devices="3",
-                       socket="/s")
+        RegistryDomain(
+            name="gpu3_domain",
+            config="p",
+            gpu_uuid="GPU-4444",
+            gpu_pci_bus_id="0000:c2:00.0",
+            host_cuda_visible_devices="3",
+            socket="/s",
+        )
     )
     domains = client_mod.resolve_selection(reg, "gpu3_domain")
     with pytest.raises(client_mod.GpuNotVisible):
@@ -113,23 +131,22 @@ def test_resolve_selection_builtin_all():
 
 def test_resolve_selection_named_group_and_dedup():
     reg = _reg()
-    reg.configs = [ConfigEntry(
-        name="p",
-        domains=["gpu0_domain", "gpu2_domain"],
-        domain_groups={"all": ["gpu0_domain", "gpu2_domain"],
-                       "training": ["gpu2_domain"]},
-    )]
+    reg.configs = [
+        ConfigEntry(
+            name="p",
+            domains=["gpu0_domain", "gpu2_domain"],
+            domain_groups={"all": ["gpu0_domain", "gpu2_domain"], "training": ["gpu2_domain"]},
+        )
+    ]
     # named group expands to its members
     assert [d.name for d in client_mod.resolve_selection(reg, "training")] == ["gpu2_domain"]
     # group + overlapping domain dedups, preserving first-seen order
-    assert [d.name for d in client_mod.resolve_selection(reg, "all,gpu0_domain")] == \
-        ["gpu0_domain", "gpu2_domain"]
+    assert [d.name for d in client_mod.resolve_selection(reg, "all,gpu0_domain")] == ["gpu0_domain", "gpu2_domain"]
 
 
 def test_resolve_selection_unknown_group_member_raises():
     reg = _reg()
-    reg.configs = [ConfigEntry(name="p", domains=["gpu0_domain"],
-                                 domain_groups={"bad": ["ghost_domain"]})]
+    reg.configs = [ConfigEntry(name="p", domains=["gpu0_domain"], domain_groups={"bad": ["ghost_domain"]})]
     with pytest.raises(KeyError):
         client_mod.resolve_selection(reg, "bad")
 
@@ -150,9 +167,14 @@ def test_list_domains_status():
 def test_check_client_failure_suggestion():
     reg = _reg()
     reg.domains.append(
-        RegistryDomain(name="gpu3_domain", config="p", gpu_uuid="GPU-4444",
-                       gpu_pci_bus_id="0000:c2:00.0", host_cuda_visible_devices="3",
-                       socket="/s")
+        RegistryDomain(
+            name="gpu3_domain",
+            config="p",
+            gpu_uuid="GPU-4444",
+            gpu_pci_bus_id="0000:c2:00.0",
+            host_cuda_visible_devices="3",
+            socket="/s",
+        )
     )
     ok, msg = client_mod.check_client(reg, "gpu3_domain", visible=_visible())
     assert not ok
@@ -170,12 +192,21 @@ def test_check_client_ok():
 
 def test_check_client_hint_uses_active_paths(monkeypatch):
     # The docker-run hint must reflect overridden runtime/MPS paths, not literals.
-    monkeypatch.setenv("SCADA_RUNTIME_DIR", "/run/custom-scada")
+    monkeypatch.setattr(registry_mod, "runtime_dir", lambda: "/run/custom-scada")
     monkeypatch.setenv("CUDA_MPS_PIPE_DIRECTORY", "/run/mps-pipe")
     monkeypatch.setenv("CUDA_MPS_LOG_DIRECTORY", "/run/mps-log")
-    reg = Registry(domains=[RegistryDomain(
-        name="d", config="c", gpu_uuid="GPU-9", gpu_pci_bus_id="0000:81:00.0",
-        host_cuda_visible_devices="0", socket="/run/custom-scada/d.sock")])
+    reg = Registry(
+        domains=[
+            RegistryDomain(
+                name="d",
+                config="c",
+                gpu_uuid="GPU-9",
+                gpu_pci_bus_id="0000:81:00.0",
+                host_cuda_visible_devices="0",
+                socket="/run/custom-scada/d.sock",
+            )
+        ]
+    )
     ok, msg = client_mod.check_client(reg, "d", visible=[])  # not visible
     assert not ok
     assert "-v /run/custom-scada:/run/custom-scada" in msg
@@ -187,12 +218,21 @@ def test_check_client_hint_uses_active_paths(monkeypatch):
 def test_check_client_hint_socket_mount_follows_socket_path(monkeypatch):
     # The socket bind-mount is derived from the domain's own stored socket path
     # (baked in at apply time), so it stays correct even when the socket lives
-    # outside the current SCADA_RUNTIME_DIR. The registry mount still tracks
+    # outside the current registry directory. The registry mount still tracks
     # runtime_dir(), where the registry file actually lives.
-    monkeypatch.setenv("SCADA_RUNTIME_DIR", "/run/custom-scada")
-    reg = Registry(domains=[RegistryDomain(
-        name="d", config="c", gpu_uuid="GPU-9", gpu_pci_bus_id="0000:81:00.0",
-        host_cuda_visible_devices="0", socket="/run/sockets-elsewhere/d.sock")])
+    monkeypatch.setattr(registry_mod, "runtime_dir", lambda: "/run/custom-scada")
+    reg = Registry(
+        domains=[
+            RegistryDomain(
+                name="d",
+                config="c",
+                gpu_uuid="GPU-9",
+                gpu_pci_bus_id="0000:81:00.0",
+                host_cuda_visible_devices="0",
+                socket="/run/sockets-elsewhere/d.sock",
+            )
+        ]
+    )
     ok, msg = client_mod.check_client(reg, "d", visible=[])  # not visible
     assert not ok
     assert "-v /run/sockets-elsewhere:/run/sockets-elsewhere" in msg

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "scadactl"
-version = "0.6.0"
+version = "0.6.1"
 description = "SCADA orchestration CLI: inventory, config, plan, apply, and client launch for GPU + NVMe hosts"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -26,7 +26,8 @@ dependencies = [
 # client ordinal mapping). nvidia-ml-py is NVIDIA's official binding and
 # provides the `pynvml` module; the separate `pynvml` shim is deprecated.
 gpu = ["nvidia-ml-py>=12"]
-dev = ["build", "pytest"]
+dev = ["build", "pytest", "pytest-cov>=6,<7"]
+lint = ["ruff==0.11.13", "codespell==2.4.1", "yamllint==1.37.1"]
 
 [project.scripts]
 scadactl = "scadactl.cli:main"
@@ -40,3 +41,15 @@ include = ["scadactl*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+
+[tool.ruff.lint]
+# Start with Python correctness checks; formatting is a separate advisory job.
+select = ["E9", "F63", "F7", "F82"]
+
+[tool.coverage.run]
+relative_files = true
+source = ["scadactl"]

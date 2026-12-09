@@ -198,9 +198,7 @@ def stop(dry_run: bool = False) -> MpsResult:
 def status(dry_run: bool = False) -> MpsResult:
     """Query the MPS control daemon's server list."""
     if dry_run:
-        return MpsResult(
-            returncode=0, stdout=f"echo get_server_list | {control_binary()}"
-        )
+        return MpsResult(returncode=0, stdout=f"echo get_server_list | {control_binary()}")
     if not is_running():
         return MpsResult(returncode=1, stdout="MPS control daemon not running")
     return _control("get_server_list\n", _mps_env())

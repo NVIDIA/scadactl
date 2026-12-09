@@ -44,6 +44,18 @@ def test_plan_resolves_host_index_and_socket(inventory):
     assert d.action == "create"
 
 
+def test_plan_and_registry_keep_default_paths_with_obsolete_runtime_override(inventory, monkeypatch):
+    from scadactl import registry as registry_mod
+
+    monkeypatch.setenv("SCADA_RUNTIME_DIR", "/run/obsolete-override")
+    plan = plan_mod.compute_plan(_config(), inventory=inventory, registry=Registry())
+    domain = plan.domains[0]
+    assert domain.socket == "/var/run/scada/scadad.swap.gpu0.sock"
+    assert domain.profiler_socket == "/var/run/scada/scadad.profiler.gpu0.sock"
+    assert "publish /var/run/scada/registry.json" in plan.host_changes
+    assert registry_mod.host_lock_path() == "/var/run/scada/host.lock"
+
+
 def test_plan_env_inherited_vs_override(inventory):
     p = plan_mod.compute_plan(_config(), inventory=inventory, registry=Registry())
     d = p.domains[0]
@@ -113,12 +125,17 @@ def test_render_plan_smoke(inventory):
 def test_render_plan_displays_pci_only_drive_without_empty_serial_separator():
     plan = plan_mod.Plan(
         config_name="lender",
-        domains=[plan_mod.DomainPlan(
-            name="d0", gpu_alias="gpu0", gpu_uuid="GPU-1",
-            gpu_pci_bus_id="0000:81:00.0", storage_backend="lender",
-            host_cuda_visible_devices="0",
-            drives=[{"serial": "", "pci_bus_id": "0000:3c:00.0"}],
-        )],
+        domains=[
+            plan_mod.DomainPlan(
+                name="d0",
+                gpu_alias="gpu0",
+                gpu_uuid="GPU-1",
+                gpu_pci_bus_id="0000:81:00.0",
+                storage_backend="lender",
+                host_cuda_visible_devices="0",
+                drives=[{"serial": "", "pci_bus_id": "0000:3c:00.0"}],
+            )
+        ],
     )
 
     text = plan_mod.render_plan(plan)
@@ -141,7 +158,7 @@ def test_build_registry_domains_resolves_pci_only_gpu_and_serial_only_drive(inve
         domains=[
             Domain(
                 name="d0",
-                gpu_uuid="",                       # PCI-only GPU selector
+                gpu_uuid="",  # PCI-only GPU selector
                 gpu_pci_bus_id="0000:81:00.0",
                 drives=[DriveRef(serial="S111", pci_bus_id="")],  # serial-only drive
             )

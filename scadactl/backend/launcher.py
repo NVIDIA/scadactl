@@ -16,9 +16,11 @@ Each invocation gets:
 from __future__ import annotations
 
 import os
+import stat
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Dict, List, Optional
 from urllib.parse import quote
 
@@ -67,9 +69,7 @@ def domain_log_dir(config: str, domain: str) -> str:
     normalized to a single path segment so a name containing ``/`` or ``..``
     cannot escape ``LOG_ROOT`` when the directory is created (as root) at launch.
     """
-    return os.path.join(
-        LOG_ROOT, _safe_segment(config, "config"), _safe_segment(domain, "domain")
-    )
+    return os.path.join(LOG_ROOT, _safe_segment(config, "config"), _safe_segment(domain, "domain"))
 
 
 @dataclass
@@ -81,19 +81,49 @@ class LaunchResult:
     stdout: str = ""
     stderr: str = ""
     pid: Optional[int] = None
+    starttime: Optional[str] = None
+    log_path: Optional[str] = None
 
     @property
     def ok(self) -> bool:
         return self.returncode == 0
 
+    def process_exited(self) -> bool:
+        """Detect a disappeared, zombie, or replaced process during startup."""
+        if self.pid is None:
+            return False
+        try:
+            fields = Path(f"/proc/{self.pid}/stat").read_text().rsplit(")", 1)[1].split()
+            return fields[0] in ("Z", "X") or (self.starttime is not None and fields[19] != self.starttime)
+        except FileNotFoundError:
+            return True
+        except (OSError, IndexError):
+            return False
 
-def read_launched_pid(log_dir: str, gpu_index: str) -> Optional[int]:
-    """Read the pid the manager recorded for ``gpu_index`` from its pidfile.
+    def startup_log(self) -> str:
+        """Return a bounded tail of the log for the current launch, with its path."""
+        if not self.log_path:
+            return f"server log directory: {self.log_dir}"
+        detail = f"server log: {self.log_path}"
+        try:
+            fd = os.open(self.log_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as log:
+                info = os.fstat(log.fileno())
+                if stat.S_ISREG(info.st_mode):
+                    log.seek(max(0, info.st_size - 4096))
+                    tail = log.read(4096).decode("utf-8", errors="replace").strip()
+                    if tail:
+                        detail += "\n" + "\n".join(tail.splitlines()[-12:])
+        except OSError:
+            pass
+        return detail
+
+
+def _read_launched_process(log_dir: str, gpu_index: str) -> tuple[Optional[int], Optional[str]]:
+    """Read the PID and start time the manager recorded for ``gpu_index``.
 
     The pidfile holds tab-separated ``<gpu>\\t<pid>\\t<exe>\\t<start>`` lines plus
-    leading ``#`` comment lines. Returns None if the file/line is absent or
-    unparsable. Read immediately after launch, before any sibling domain's
-    invocation rewrites the shared pidfile.
+    leading ``#`` comment lines. An absent or invalid row yields no identity.
     """
     path = os.path.join(log_dir, PIDFILE_NAME)
     try:
@@ -103,13 +133,24 @@ def read_launched_pid(log_dir: str, gpu_index: str) -> Optional[int]:
                 if not line or line.startswith("#"):
                     continue
                 parts = line.split("\t")
-                if len(parts) >= 2 and parts[0] == str(gpu_index):
+                if len(parts) >= 4 and parts[0] == str(gpu_index):
                     try:
-                        return int(parts[1])
+                        return int(parts[1]), parts[3]
                     except ValueError:
-                        return None
+                        break
     except OSError:
-        return None
+        pass
+    return None, None
+
+
+def _launch_log_path(stdout: str, log_dir: str) -> Optional[str]:
+    """Use the manager's current launch output, even if older logs exist."""
+    prefix = "[manage-scada-domains] [launch]   log file: "
+    for line in stdout.splitlines():
+        if line.startswith(prefix):
+            path = line.removeprefix(prefix)
+            if os.path.dirname(path) == os.path.realpath(log_dir):
+                return path
     return None
 
 
@@ -152,8 +193,10 @@ def launch_domain(
     group_args = ["--group", socket_group] if socket_group else []
     profiler_args = ["--profiler-socket", profiler_socket] if profiler_socket else []
     backend_args = [
-        "--storage-backend", storage_backend,
-        "--domain-binary", domain_binary(storage_backend),
+        "--storage-backend",
+        storage_backend,
+        "--domain-binary",
+        domain_binary(storage_backend),
     ]
 
     if dry_run:
@@ -168,9 +211,7 @@ def launch_domain(
             *profiler_args,
             *group_args,
         ]
-        return LaunchResult(
-            returncode=0, config_line=config_line, log_dir=log_dir, cmd=cmd
-        )
+        return LaunchResult(returncode=0, config_line=config_line, log_dir=log_dir, cmd=cmd)
 
     os.makedirs(log_dir, exist_ok=True)
     fd, cfg_path = tempfile.mkstemp(prefix="scada-domain-", suffix=".cfg")
@@ -188,14 +229,8 @@ def launch_domain(
             *profiler_args,
             *group_args,
         ]
-        proc = subprocess.run(
-            cmd, capture_output=True, text=True, env=env, check=False
-        )
-        pid = (
-            read_launched_pid(log_dir, str(host_cuda_index))
-            if proc.returncode == 0
-            else None
-        )
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=env, check=False)
+        pid, starttime = _read_launched_process(log_dir, str(host_cuda_index)) if proc.returncode == 0 else (None, None)
         return LaunchResult(
             returncode=proc.returncode,
             config_line=config_line,
@@ -204,6 +239,8 @@ def launch_domain(
             stdout=proc.stdout,
             stderr=proc.stderr,
             pid=pid,
+            starttime=starttime,
+            log_path=_launch_log_path(proc.stdout, log_dir),
         )
     finally:
         try:
@@ -212,14 +249,16 @@ def launch_domain(
             pass
 
 
-def stop_domain(
-    config: str, domain: str, storage_backend: str = "kernel", dry_run: bool = False
-) -> LaunchResult:
+def stop_domain(config: str, domain: str, storage_backend: str = "kernel", dry_run: bool = False) -> LaunchResult:
     """Stop one domain launched under its per-domain log dir (pidfile-verified)."""
     log_dir = domain_log_dir(config, domain)
     cmd = [
-        manage_script_path(), "stop", "--log-dir", log_dir,
-        "--domain-binary", domain_binary(storage_backend),
+        manage_script_path(),
+        "stop",
+        "--log-dir",
+        log_dir,
+        "--domain-binary",
+        domain_binary(storage_backend),
     ]
     if dry_run:
         return LaunchResult(returncode=0, log_dir=log_dir, cmd=cmd)
@@ -231,3 +270,36 @@ def stop_domain(
         stdout=proc.stdout,
         stderr=proc.stderr,
     )
+
+
+def connected_clients(socket_path: str) -> Optional[int]:
+    """Number of clients connected to a domain's Unix socket, ``None`` if unknown.
+
+    Accepted connections keep the listener's path in ``/proc/net/unix``, so count
+    connected (state 03) stream/seqpacket rows with that path, skipping the
+    listener itself. Only sees the caller's network namespace.
+    """
+    if not socket_path:
+        return None
+    count = 0
+    try:
+        with open("/proc/net/unix", encoding="utf-8", errors="surrogateescape") as sockets:
+            if next(sockets, "").split() != ["Num", "RefCount", "Protocol", "Flags", "Type", "St", "Inode", "Path"]:
+                return None
+            for line in sockets:
+                # Path is optional and may contain spaces. Keep it intact.
+                fields = line.split(maxsplit=7)
+                if len(fields) < 7:
+                    return None
+                flags, kind, state = (int(value, 16) for value in fields[3:6])
+                if (
+                    len(fields) == 8
+                    and fields[7].removesuffix("\n") == socket_path
+                    and kind in (1, 5)
+                    and state == 3
+                    and not flags & 0x10000
+                ):
+                    count += 1
+    except (OSError, ValueError):
+        return None
+    return count

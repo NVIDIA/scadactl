@@ -64,7 +64,8 @@ packages. See [DEPENDENCIES.md](DEPENDENCIES.md) for capability requirements.
 | PyYAML | MIT | [License](https://github.com/yaml/pyyaml/blob/main/LICENSE) |
 | Optional `nvidia-ml-py` 12+ | BSD-3-Clause | [Project licensing](https://pypi.org/project/nvidia-ml-py/) |
 | Bash 4+ | GPL-3.0-or-later | [Project licensing](https://www.gnu.org/software/bash/bash.html) |
-| `pciutils` (declared Debian dependency) | GPL-2.0-or-later | [License](https://github.com/pciutils/pciutils/blob/master/COPYING) |
+| `pciutils`: `lspci`, `setpci` | GPL-2.0-or-later | [License](https://github.com/pciutils/pciutils/blob/master/COPYING) |
+| `kmod`: `modinfo` | GPL-2.0-or-later | [Source copyright and license](https://github.com/kmod-project/kmod/blob/master/tools/modinfo.c) |
 | `procps`: `pgrep`, `pkill` | GPL-2.0-or-later | [Source copyright and license](https://github.com/procps-ng/procps/blob/master/src/pgrep.c) |
 | `psmisc`: `fuser` | GPL-2.0-or-later | [License](https://gitlab.com/psmisc/psmisc/-/blob/master/COPYING) |
 | `util-linux`: `lsblk` | GPL-2.0-or-later | [Source copyright and license](https://github.com/util-linux/util-linux/blob/v2.39.3/misc-utils/lsblk.c) |
@@ -72,6 +73,7 @@ packages. See [DEPENDENCIES.md](DEPENDENCIES.md) for capability requirements.
 | GNU `sed` | GPL-3.0-or-later | [Source copyright and license](https://github.com/mirror/sed/blob/master/sed/sed.c) |
 | `awk` implementation: `mawk` or GNU `gawk` | mawk: GPL-2.0-only; gawk: GPL-3.0-or-later | [mawk copyright and license](https://github.com/ThomasDickey/mawk-snapshots/blob/master/main.c); [gawk licensing](https://www.gnu.org/software/gawk/manual/gawk.html) |
 | Optional `nvme-cli` | GPL-2.0-only | [License](https://github.com/linux-nvme/nvme-cli/blob/master/LICENSE) |
+| Optional `fio` | GPL-2.0-only | [License](https://github.com/axboe/fio/blob/master/COPYING) |
 
 ### Build and test packages
 
@@ -92,5 +94,6 @@ packages or maintainer scripts. Any later distribution bundling dependencies or
 generated third-party material must carry the notices and license terms required
 for that distribution.
 
-Externally installed NVIDIA drivers, CUDA components, SCADA domain servers, and
-storage backends are not included or relicensed by this source release.
+Externally installed NVIDIA drivers, CUDA components, SCADA domain servers,
+storage backends, and the UNVMe benchmark are not included or relicensed by
+this source release.

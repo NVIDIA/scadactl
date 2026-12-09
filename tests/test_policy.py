@@ -12,6 +12,7 @@ from scadactl import cli
 from scadactl import config as config_mod
 from scadactl import inventory as inv_mod
 from scadactl import policy as policy_mod
+from scadactl import store as store_mod
 from scadactl.models import Config, Domain, DriveRef, Policy, PolicyEntry
 
 
@@ -21,8 +22,12 @@ def _config_gpu0() -> Config:
         name="t",
         mps_enabled=False,
         domains=[
-            Domain(name="d0", gpu_uuid="GPU-1111", gpu_pci_bus_id="0000:81:00.0",
-                   drives=[DriveRef(serial="S111", pci_bus_id="0000:83:00.0")]),
+            Domain(
+                name="d0",
+                gpu_uuid="GPU-1111",
+                gpu_pci_bus_id="0000:81:00.0",
+                drives=[DriveRef(serial="S111", pci_bus_id="0000:83:00.0")],
+            ),
         ],
     )
 
@@ -36,8 +41,9 @@ def test_load_empty_when_absent():
 
 def test_save_load_roundtrip():
     pol = Policy(
-        gpu_block=[PolicyEntry(key="GPU-3333", pci_bus_id="0000:c1:00.0",
-                               reason="reserved", added="2026-07-18 12:00:00")],
+        gpu_block=[
+            PolicyEntry(key="GPU-3333", pci_bus_id="0000:c1:00.0", reason="reserved", added="2026-07-18 12:00:00")
+        ],
         drive_allow=[PolicyEntry(key="S111", pci_bus_id="0000:83:00.0")],
     )
     policy_mod.save(pol)
@@ -51,10 +57,9 @@ def test_save_load_roundtrip():
 # Decisions
 # --------------------------------------------------------------------------- #
 def test_block_by_serial_or_pci():
-    pol = Policy(drive_block=[PolicyEntry(key="S444", pci_bus_id="0000:c4:00.0",
-                                          reason="boot spare")])
+    pol = Policy(drive_block=[PolicyEntry(key="S444", pci_bus_id="0000:c4:00.0", reason="boot spare")])
     assert policy_mod.drive_decision(pol, "S444", None) == (True, "boot spare")
-    assert policy_mod.drive_decision(pol, None, "0000:c4:00.0")[0] is True   # by PCI
+    assert policy_mod.drive_decision(pol, None, "0000:c4:00.0")[0] is True  # by PCI
     assert policy_mod.drive_decision(pol, "S111", "0000:83:00.0") == (False, None)
 
 
@@ -77,10 +82,12 @@ def test_block_wins_over_allow():
 # Inventory annotation
 # --------------------------------------------------------------------------- #
 def test_annotate_marks_blocked_devices(inventory):
-    policy_mod.save(Policy(
-        gpu_block=[PolicyEntry(key="GPU-3333", reason="reserved")],
-        drive_block=[PolicyEntry(key="S444")],
-    ))
+    policy_mod.save(
+        Policy(
+            gpu_block=[PolicyEntry(key="GPU-3333", reason="reserved")],
+            drive_block=[PolicyEntry(key="S444")],
+        )
+    )
     inv_mod._annotate_policy(inventory)
     assert inventory.gpus[2].blocked and inventory.gpus[2].block_reason == "reserved"
     assert inventory.drives[3].blocked
@@ -136,8 +143,7 @@ def test_policy_block_list_unblock_cycle(monkeypatch, capsys, inventory):
     monkeypatch.setattr(os, "geteuid", lambda: 0)
     monkeypatch.setattr(cli.inventory_mod, "collect_inventory", lambda: inventory)
 
-    assert cli.main(["policy", "block", "--gpus", "gpu2", "--drives", "nvme3",
-                     "--reason", "reserved for team X"]) == 0
+    assert cli.main(["policy", "block", "--gpus", "gpu2", "--drives", "nvme3", "--reason", "reserved for team X"]) == 0
     pol = policy_mod.load()
     assert [e.key for e in pol.gpu_block] == ["GPU-3333"]
     assert [e.key for e in pol.drive_block] == ["S444"]
@@ -159,10 +165,90 @@ def test_policy_block_unknown_device_errors(monkeypatch, capsys, inventory):
     assert "unknown device" in capsys.readouterr().err
 
 
+def test_policy_edits_refuse_to_block_an_enabled_config(monkeypatch, capsys, inventory):
+    # Schedulers may offer an enabled config, and apply would refuse its blocked devices.
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(cli.inventory_mod, "collect_inventory", lambda: inventory)
+    store_mod.save(_config_gpu0())
+    store_mod.enable("t")
+    hint = "disable first: scadactl config disable -- t"
+    for argv, device in [
+        (["policy", "block", "--gpus", "gpu0"], "GPU GPU-1111 of 't'"),
+        (["policy", "block", "--drives", "nvme0"], "drive S111 of 't'"),
+        (["policy", "allow", "--gpus", "gpu1"], "GPU GPU-1111 of 't'"),  # an allow list blocks the rest
+    ]:
+        assert cli.main(argv) == 2
+        err = capsys.readouterr().err
+        assert f"error: would block {device}; " in err and hint in err
+    assert policy_mod.load().is_empty()
+    assert cli.main(["policy", "block", "--gpus", "gpu2"]) == 0  # not t's
+    assert cli.main(["config", "disable", "t"]) == 0
+    assert cli.main(["policy", "block", "--gpus", "gpu0"]) == 0
+
+
+def test_policy_edits_ignore_enabled_devices_already_blocked(monkeypatch, inventory):
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(cli.inventory_mod, "collect_inventory", lambda: inventory)
+    policy_mod.save(Policy(gpu_block=[PolicyEntry(key="GPU-1111", pci_bus_id="0000:81:00.0")]))
+    store_mod.save(_config_gpu0())
+    store_mod.enable("t")  # by hand, on a blocked GPU
+    assert cli.main(["policy", "block", "--gpus", "gpu2"]) == 0  # this edit blocks nothing of t's
+
+
+def test_policy_edit_suggests_one_disable_per_config(monkeypatch, capsys, inventory):
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(cli.inventory_mod, "collect_inventory", lambda: inventory)
+    store_mod.save(_config_gpu0())
+    u = Config(
+        name="u",
+        domains=[
+            Domain(
+                name="u0",
+                gpu_uuid="GPU-2222",
+                gpu_pci_bus_id="0000:82:00.0",
+                drives=[DriveRef(serial="S222", pci_bus_id="0000:84:00.0")],
+            )
+        ],
+    )
+    store_mod.save(u)
+    store_mod.enable("t")
+    store_mod.enable("u")
+    assert cli.main(["policy", "allow", "--gpus", "gpu2"]) == 2  # leaves out both t's and u's GPUs
+    err = capsys.readouterr().err
+    hint = "disable first: scadactl config disable -- t; scadactl config disable -- u"
+    assert hint in err
+    for cmd in hint.split(": ", 1)[1].split("; "):  # each suggested command works
+        assert cli.main(cmd.split()[1:]) == 0
+    assert cli.main(["policy", "allow", "--gpus", "gpu2"]) == 0
+
+
+def test_policy_edits_check_the_enabled_entries(monkeypatch, capsys, inventory):
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(cli.inventory_mod, "collect_inventory", lambda: inventory)
+    store_mod.save(_config_gpu0())
+    store_mod.enable("t")
+    # What schedulers read is a copy on GPU-4444, not a link to t.yaml (on GPU-1111).
+    entry = os.path.join(store_mod.enabled_dir(), "t.yaml")
+    os.remove(entry)
+    copy = _config_gpu0()
+    copy.domains[0].gpu_uuid, copy.domains[0].gpu_pci_bus_id = "GPU-4444", "0000:c2:00.0"
+    config_mod.save_config(copy, entry)
+    assert cli.main(["policy", "block", "--gpus", "gpu3"]) == 2
+    err = capsys.readouterr().err
+    assert "error: cannot check the enabled configs: " in err
+    assert f"is not a link to {os.path.join(store_mod.available_dir(), 't.yaml')}" in err
+    assert policy_mod.load().is_empty()
+    # Unblocking needs no check, so a broken entry does not stop it.
+    policy_mod.save(Policy(gpu_block=[PolicyEntry(key="GPU-3333", pci_bus_id="0000:c1:00.0")]))
+    assert cli.main(["policy", "unblock", "--gpus", "gpu2"]) == 0
+    assert policy_mod.load().is_empty()
+
+
 def test_policy_load_rejects_non_mapping():
     # Valid YAML that is not a mapping (a list/scalar) must raise PolicyError,
     # not an unexpected AttributeError inside Policy.from_dict().
     import pytest
+
     path = policy_mod.policy_file()
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:

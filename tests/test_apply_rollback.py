@@ -11,6 +11,10 @@ orphan the domains it could not stop.
 
 from __future__ import annotations
 
+import shlex
+
+import pytest
+
 from scadactl import apply as apply_mod
 from scadactl import reconcile as reconcile_mod
 from scadactl import registry as registry_mod
@@ -19,26 +23,59 @@ from scadactl.backend.binding import BindResult
 from scadactl.backend.launcher import LaunchResult
 from scadactl.backend.mps import MpsResult
 from scadactl.models import (
-    Config, Domain, Drive, DriveRef, GPU, Inventory, Registry,
-    RegistryDomain, RegistryDrive,
+    Config,
+    Domain,
+    Drive,
+    DriveRef,
+    GPU,
+    Inventory,
+    Registry,
+    RegistryDomain,
+    RegistryDrive,
 )
+
+_RECOVER_UNVME_MAPPING = apply_mod._recover_unvme_mapping  # the fixture below stubs it
+
+
+@pytest.fixture(autouse=True)
+def _unvme_nodes(monkeypatch):
+    """Drives already on unvme have a /dev/unvmeN, as their sysfs identity would show."""
+    monkeypatch.setattr(
+        apply_mod,
+        "_recover_unvme_mapping",
+        lambda inv: {d.pci_bus_id: f"/dev/unvme{i}" for i, d in enumerate(inv.drives) if d.driver == "unvme"},
+    )
 
 
 def _inventory(driver: str = "nvme") -> Inventory:
     """A 2-GPU / 2-drive synthetic inventory (smaller than the shared fixture)."""
     gpus = [
-        GPU(alias="gpu0", smi_index=0, uuid="GPU-1111", pci_bus_id="0000:81:00.0",
-            name="NVIDIA H100 80GB"),
-        GPU(alias="gpu1", smi_index=1, uuid="GPU-2222", pci_bus_id="0000:82:00.0",
-            name="NVIDIA H100 80GB"),
+        GPU(alias="gpu0", smi_index=0, uuid="GPU-1111", pci_bus_id="0000:81:00.0", name="NVIDIA H100 80GB"),
+        GPU(alias="gpu1", smi_index=1, uuid="GPU-2222", pci_bus_id="0000:82:00.0", name="NVIDIA H100 80GB"),
     ]
     drives = [
-        Drive(alias="nvme0", linux_device="/dev/nvme2n1", serial="S111", model="PM1735",
-              lba_size=4096, namespace=1, pci_bus_id="0000:83:00.0", pcie="gen4 x4",
-              driver=driver),
-        Drive(alias="nvme1", linux_device="/dev/nvme3n1", serial="S222", model="PM1735",
-              lba_size=4096, namespace=1, pci_bus_id="0000:84:00.0", pcie="gen4 x4",
-              driver=driver),
+        Drive(
+            alias="nvme0",
+            linux_device="/dev/nvme2n1",
+            serial="S111",
+            model="PM1735",
+            lba_size=4096,
+            namespace=1,
+            pci_bus_id="0000:83:00.0",
+            pcie="gen4 x4",
+            driver=driver,
+        ),
+        Drive(
+            alias="nvme1",
+            linux_device="/dev/nvme3n1",
+            serial="S222",
+            model="PM1735",
+            lba_size=4096,
+            namespace=1,
+            pci_bus_id="0000:84:00.0",
+            pcie="gen4 x4",
+            driver=driver,
+        ),
     ]
     return Inventory(gpus=gpus, drives=drives)
 
@@ -49,28 +86,41 @@ def _config(mps_enabled: bool = False) -> Config:
         name="rb-cfg",
         mps_enabled=mps_enabled,
         domains=[
-            Domain(name="d0", gpu_uuid="GPU-1111", gpu_pci_bus_id="0000:81:00.0",
-                   drives=[DriveRef(serial="S111", pci_bus_id="0000:83:00.0")]),
-            Domain(name="d1", gpu_uuid="GPU-2222", gpu_pci_bus_id="0000:82:00.0",
-                   drives=[DriveRef(serial="S222", pci_bus_id="0000:84:00.0")]),
+            Domain(
+                name="d0",
+                gpu_uuid="GPU-1111",
+                gpu_pci_bus_id="0000:81:00.0",
+                drives=[DriveRef(serial="S111", pci_bus_id="0000:83:00.0")],
+            ),
+            Domain(
+                name="d1",
+                gpu_uuid="GPU-2222",
+                gpu_pci_bus_id="0000:82:00.0",
+                drives=[DriveRef(serial="S222", pci_bus_id="0000:84:00.0")],
+            ),
         ],
     )
 
 
 def _fake_launch_all_ok(
-    config, domain, host_cuda_index, unvme_devices, resolved_server_env,
-    socket_group=None, profiler_socket="", dry_run=False
+    config,
+    domain,
+    host_cuda_index,
+    unvme_devices,
+    resolved_server_env,
+    socket_group=None,
+    profiler_socket="",
+    dry_run=False,
 ):
     """Both domains launch OK (used to exercise the publish-failure path)."""
-    return LaunchResult(
-        returncode=0, config_line=f"0 {unvme_devices}", log_dir=f"/tmp/{domain}", pid=222
-    )
+    return LaunchResult(returncode=0, config_line=f"0 {unvme_devices}", log_dir=f"/tmp/{domain}", pid=222)
 
 
 def _recording_mps_stop(calls, ok=True):
     def _fake(dry_run=False):
         calls.append(dry_run)
         return MpsResult(returncode=0 if ok else 1, stderr="" if ok else "mps stuck")
+
     return _fake
 
 
@@ -95,8 +145,10 @@ def _fake_bind_ok(pci_addresses, dry_run=False, non_interactive=True):
 
 def _fake_bind_fail(bound_pci):
     """A bind that fails after having managed to bind ``bound_pci``."""
+
     def _fake(pci_addresses, dry_run=False, non_interactive=True):
         return BindResult(returncode=1, bound_pci=list(bound_pci), stderr="bind boom")
+
     return _fake
 
 
@@ -119,14 +171,18 @@ def _fake_bind_none(pci_addresses, dry_run=False, non_interactive=True):
 
 
 def _fake_launch_first_ok_second_fail(
-    config, domain, host_cuda_index, unvme_devices, resolved_server_env,
-    socket_group=None, profiler_socket="", dry_run=False
+    config,
+    domain,
+    host_cuda_index,
+    unvme_devices,
+    resolved_server_env,
+    socket_group=None,
+    profiler_socket="",
+    dry_run=False,
 ):
     """Domain d0 launches OK; d1 fails."""
     if domain == "d0":
-        return LaunchResult(
-            returncode=0, config_line="0 /dev/unvme0", log_dir="/tmp/d0", pid=111
-        )
+        return LaunchResult(returncode=0, config_line="0 /dev/unvme0", log_dir="/tmp/d0", pid=111)
     return LaunchResult(returncode=1, stderr="boom")
 
 
@@ -134,8 +190,9 @@ def _recording_unbind(calls, ok=True):
     def _fake(pci_addresses, dry_run=False):
         calls.append(list(pci_addresses))
         if ok:
-            return BindResult(returncode=0)
+            return BindResult(returncode=0, released_pci=list(pci_addresses))
         return BindResult(returncode=1, stderr="unbind boom")
+
     return _fake
 
 
@@ -145,6 +202,7 @@ def _recording_stop(calls, ok=True):
         if ok:
             return LaunchResult(returncode=0)
         return LaunchResult(returncode=1, stderr="stuck")
+
     return _fake
 
 
@@ -152,6 +210,7 @@ def _recording_launch(calls):
     def _fake(*args, **kwargs):
         calls.append((args, kwargs))
         return LaunchResult(returncode=0)
+
     return _fake
 
 
@@ -181,6 +240,105 @@ def test_launch_failure_rolls_back_clean(runtime_dir, monkeypatch):
     assert not [d for d in reg.domains if d.config == cfg.name]
 
 
+@pytest.mark.parametrize("stop_ok", [True, False])
+def test_rollback_removes_the_profiler_socket_of_each_domain_it_stopped(runtime_dir, monkeypatch, stop_ok):
+    # Like `stop`, rollback cleans up the managed profiler endpoint a stopped
+    # server can leave behind -- but only once that server is actually stopped.
+    import stat as stat_mod
+    from types import SimpleNamespace
+
+    inv = _inventory(driver="nvme")
+    cfg = _config()
+    d0_profiler = apply_mod.build_registry_domains(cfg, inv)[0].profiler_socket
+
+    monkeypatch.setattr(binding, "bind_drives", _fake_bind_ok)
+    monkeypatch.setattr(binding, "unbind_drives", _recording_unbind([]))
+    monkeypatch.setattr(launcher, "stop_domain", _recording_stop([], ok=stop_ok))
+    monkeypatch.setattr(launcher, "launch_domain", _fake_launch_first_ok_second_fail)
+    monkeypatch.setattr(apply_mod.os, "lstat", lambda path: SimpleNamespace(st_mode=stat_mod.S_IFSOCK))
+    removed = []
+    monkeypatch.setattr(apply_mod.os, "unlink", lambda path: removed.append(path))
+
+    res = apply_mod.apply_config(cfg, inv, dry_run=False)
+
+    assert not res.ok
+    assert removed == ([d0_profiler] if stop_ok else [])
+
+
+def test_rollback_reports_a_drive_that_did_not_return_to_nvme(runtime_dir, monkeypatch):
+    # Rollback releases with the `stop --module-only` step, so an unload that exits
+    # 0 but leaves a drive off nvme is an incomplete rollback, not a clean one.
+    inv = _inventory(driver="nvme")
+    cfg = _config()
+
+    monkeypatch.setattr(binding, "bind_drives", _fake_bind_ok)
+    monkeypatch.setattr(
+        binding, "unbind_drives", lambda pci, dry_run=False: BindResult(returncode=0, released_pci=list(pci)[:1])
+    )
+    monkeypatch.setattr(launcher, "stop_domain", _recording_stop([], ok=True))
+    monkeypatch.setattr(launcher, "launch_domain", _fake_launch_first_ok_second_fail)
+
+    res = apply_mod.apply_config(cfg, inv, dry_run=False)
+
+    assert not res.ok
+    assert any("rollback: drive release incomplete" in e and "0000:84:00.0" in e for e in res.errors)
+    assert not any("re-run the stop" in e for e in res.errors)  # apply has no stop to re-run
+    assert (
+        "rollback: drive(s) 0000:84:00.0 not released; once nothing holds them, "
+        f"run '{binding.unload_script_path()} 0000:84:00.0'"
+    ) in res.errors
+    assert not any("rolled back all changes" in a for a in res.actions)
+    assert any("rollback incomplete" in a for a in res.actions)
+
+
+@pytest.mark.parametrize("script", [None, "/opt/scada tools/scada-unload-modules"])
+def test_rollback_refuses_to_release_a_held_drive(runtime_dir, monkeypatch, script):
+    # A held drive is left bound, with the command that releases it (apply's
+    # --force only overrides device policy).
+    if script:
+        monkeypatch.setenv("SCADA_UNLOAD_SCRIPT", script)
+    inv = _inventory(driver="nvme")
+    cfg = _config()
+
+    monkeypatch.setattr(binding, "bind_drives", _fake_bind_ok)
+    monkeypatch.setattr(binding, "unbind_drives", lambda *a, **k: pytest.fail("must not unbind a held drive"))
+    monkeypatch.setattr(launcher, "stop_domain", _recording_stop([], ok=True))
+    monkeypatch.setattr(launcher, "launch_domain", _fake_launch_first_ok_second_fail)
+    monkeypatch.setattr(binding, "drive_holders", lambda p: {"0000:84:00.0": ("/dev/unvme1", [4242])})
+    monkeypatch.setattr(binding, "process_name", lambda pid: "qa-server")
+
+    res = apply_mod.apply_config(cfg, inv, dry_run=False)
+
+    assert not res.ok
+    assert "rollback: drive 0000:84:00.0 (/dev/unvme1) is held by pid 4242 (qa-server)" in res.errors
+    assert not any("--force" in e for e in res.errors)
+    # One held drive stops the whole release, so the free one is left bound too.
+    prefix = "rollback: drive(s) 0000:83:00.0, 0000:84:00.0 not released; once nothing holds them, run "
+    (hint,) = [e[len(prefix) :] for e in res.errors if e.startswith(prefix)]
+    assert shlex.split(hint[1:-1]) == [binding.unload_script_path(), "0000:83:00.0", "0000:84:00.0"]
+    assert any("rollback incomplete" in a for a in res.actions)
+
+
+def test_rollback_names_the_same_release_command_after_a_failed_self_heal(runtime_dir, monkeypatch):
+    # The unload command goes by PCI, so it works while the config is still registered.
+    inv = _inventory(driver="unvme")
+    cfg = _config()
+    desired = apply_mod.build_registry_domains(cfg, inv)
+    registry_mod.write_registry(registry_mod.reconcile_add_config(Registry(), cfg.name, desired))
+    inv.drives[0].driver = "nvme"  # d0's drive fell back to nvme and its server died
+    monkeypatch.setattr(reconcile_mod, "_domain_alive", lambda rd: rd.name == "d1")
+    monkeypatch.setattr(binding, "bind_drives", _fake_bind_ok)
+    monkeypatch.setattr(launcher, "launch_domain", lambda *a, **k: LaunchResult(returncode=1, stderr="boom"))
+    monkeypatch.setattr(binding, "drive_holders", lambda p: {"0000:83:00.0": ("/dev/unvme0", [4242])})
+
+    res = apply_mod.apply_config(cfg, inv, dry_run=False)
+
+    assert (
+        "rollback: drive(s) 0000:83:00.0 not released; once nothing holds them, "
+        f"run '{binding.unload_script_path()} 0000:83:00.0'"
+    ) in res.errors
+
+
 def test_launch_failure_persists_residual_when_rollback_incomplete(runtime_dir, monkeypatch):
     inv = _inventory(driver="nvme")
     cfg = _config()
@@ -195,8 +353,10 @@ def test_launch_failure_persists_residual_when_rollback_incomplete(runtime_dir, 
     res = apply_mod.apply_config(cfg, inv, dry_run=False)
 
     assert not res.ok
-    assert any("rollback: could not stop domain" in e for e in res.errors)
-    assert any("scadactl stop --config" in a for a in res.actions)
+    assert any(e.startswith("rollback: domain d0 (config rb-cfg): stop failed") for e in res.errors)
+    # Name only the domain left running: a broader stop would also take down the
+    # domains that were running before this apply.
+    assert any("'scadactl stop --config rb-cfg --domains d0' to retry cleanup" in a for a in res.actions)
 
     # Rollback must HALT once a domain cannot be stopped: that server is still
     # running and holding its /dev/unvmeN, so its drives must NOT be released.
@@ -208,24 +368,52 @@ def test_launch_failure_persists_residual_when_rollback_incomplete(runtime_dir, 
     assert [d.name for d in owned] == ["d0"]
 
 
+def test_rollback_skips_the_stop_of_a_server_that_already_exited(runtime_dir, monkeypatch):
+    # d0's server exited before its socket came up: there is nothing to stop, so
+    # the rollback does not halt and still releases the drives.
+    inv = _inventory(driver="nvme")
+    cfg = _config()
+
+    monkeypatch.setattr(binding, "bind_drives", _fake_bind_ok)
+    unbind_calls: list = []
+    monkeypatch.setattr(binding, "unbind_drives", _recording_unbind(unbind_calls))
+    monkeypatch.setattr(launcher, "launch_domain", _fake_launch_all_ok)
+    monkeypatch.setattr(apply_mod, "_wait_for_domain_socket", lambda *args: "timeout")
+    monkeypatch.setattr(reconcile_mod, "_domain_alive", lambda rd: False)
+    monkeypatch.setattr(launcher, "stop_domain", lambda *a, **k: pytest.fail("nothing to stop"))
+
+    res = apply_mod.apply_config(cfg, inv, dry_run=False)
+
+    assert not res.ok
+    assert any("did not become ready" in e for e in res.errors)
+    assert unbind_calls == [["0000:83:00.0", "0000:84:00.0"]]
+    assert any("rolled back all changes" in a for a in res.actions)
+
+
 def test_conflict_with_other_active_config_does_not_mutate(runtime_dir, monkeypatch):
     # A drive owned by a *different* active config is never seized: apply errors
     # up front and touches nothing (no bind/unbind/launch/stop).
     inv = _inventory(driver="unvme")
     cfg = _config()
     other = registry_mod.reconcile_add_config(
-        Registry(), "other",
-        [RegistryDomain(name="o0", config="other", gpu_uuid="GPU-1111",
-                        gpu_pci_bus_id="0000:81:00.0", host_cuda_visible_devices="0",
-                        socket="/s", drives=[RegistryDrive(
-                            linux_device_before_bind=None, serial="S111",
-                            pci_bus_id="0000:83:00.0")])],
+        Registry(),
+        "other",
+        [
+            RegistryDomain(
+                name="o0",
+                config="other",
+                gpu_uuid="GPU-1111",
+                gpu_pci_bus_id="0000:81:00.0",
+                host_cuda_visible_devices="0",
+                socket="/s",
+                drives=[RegistryDrive(linux_device_before_bind=None, serial="S111", pci_bus_id="0000:83:00.0")],
+            )
+        ],
     )
     registry_mod.write_registry(other)
 
     bind_calls: list = []
-    monkeypatch.setattr(binding, "bind_drives",
-                        lambda p, dry_run=False: bind_calls.append(list(p)) or _fake_bind_ok(p))
+    monkeypatch.setattr(binding, "bind_drives", lambda p, dry_run=False: bind_calls.append(list(p)) or _fake_bind_ok(p))
     unbind_calls: list = []
     monkeypatch.setattr(binding, "unbind_drives", _recording_unbind(unbind_calls))
     launch_calls: list = []
@@ -237,16 +425,15 @@ def test_conflict_with_other_active_config_does_not_mutate(runtime_dir, monkeypa
     assert bind_calls == [] and unbind_calls == [] and launch_calls == []
 
 
-def test_unmanaged_orphan_drives_are_reclaimed_and_rebuilt(runtime_dir, monkeypatch):
-    # Drives bound to unvme with no registry owner are stale: freed, then rebound
-    # and rebuilt. Pin the usage probe to "confirmed free" so reclaim proceeds
-    # regardless of whether fuser is installed on the test host (the default now
-    # fails closed -- refuses reclaim -- when usage cannot be established).
+def test_unmanaged_idle_drives_are_adopted_without_rebind(runtime_dir, monkeypatch):
+    # Idle unmanaged unvme drives (e.g. after `apply --module-only`) are adopted
+    # as is: no unbind or rebind, just the launch.
     inv = _inventory(driver="unvme")
     cfg = _config()
 
     monkeypatch.setattr(reconcile_mod, "_device_in_use", lambda dev: False)
-    monkeypatch.setattr(binding, "bind_drives", _fake_bind_ok)
+    bind_calls: list = []
+    monkeypatch.setattr(binding, "bind_drives", lambda p, **k: bind_calls.append(list(p)) or _fake_bind_ok(p))
     unbind_calls: list = []
     monkeypatch.setattr(binding, "unbind_drives", _recording_unbind(unbind_calls))
     monkeypatch.setattr(launcher, "launch_domain", _fake_launch_all_ok)
@@ -254,8 +441,8 @@ def test_unmanaged_orphan_drives_are_reclaimed_and_rebuilt(runtime_dir, monkeypa
     res = apply_mod.apply_config(cfg, inv, dry_run=False)
 
     assert res.ok, res.errors
-    assert unbind_calls == [["0000:83:00.0", "0000:84:00.0"]]   # the reclaim
-    assert any("reclaim" in a.lower() for a in res.actions)
+    assert bind_calls == [] and unbind_calls == []
+    assert any("adopting" in a for a in res.actions)
     assert {d.name for d in res.registry.domains if d.config == cfg.name} == {"d0", "d1"}
 
 
@@ -264,13 +451,11 @@ def test_unchanged_reapply_is_a_noop(runtime_dir, monkeypatch):
     inv = _inventory(driver="unvme")
     cfg = _config()
     desired = apply_mod.build_registry_domains(cfg, inv)
-    registry_mod.write_registry(
-        registry_mod.reconcile_add_config(Registry(), cfg.name, desired))
+    registry_mod.write_registry(registry_mod.reconcile_add_config(Registry(), cfg.name, desired))
     monkeypatch.setattr(reconcile_mod, "_domain_alive", lambda rd: True)
 
     bind_calls: list = []
-    monkeypatch.setattr(binding, "bind_drives",
-                        lambda p, dry_run=False: bind_calls.append(list(p)) or _fake_bind_ok(p))
+    monkeypatch.setattr(binding, "bind_drives", lambda p, dry_run=False: bind_calls.append(list(p)) or _fake_bind_ok(p))
     launch_calls: list = []
     monkeypatch.setattr(launcher, "launch_domain", _recording_launch(launch_calls))
 
@@ -287,8 +472,7 @@ def test_dead_managed_domain_is_self_healed(runtime_dir, monkeypatch):
     inv = _inventory(driver="unvme")
     cfg = _config()
     desired = apply_mod.build_registry_domains(cfg, inv)
-    registry_mod.write_registry(
-        registry_mod.reconcile_add_config(Registry(), cfg.name, desired))
+    registry_mod.write_registry(registry_mod.reconcile_add_config(Registry(), cfg.name, desired))
     monkeypatch.setattr(reconcile_mod, "_domain_alive", lambda rd: rd.name == "d1")
 
     monkeypatch.setattr(binding, "bind_drives", _fake_bind_ok)
@@ -304,8 +488,34 @@ def test_dead_managed_domain_is_self_healed(runtime_dir, monkeypatch):
     assert {d.name for d in res.registry.domains if d.config == cfg.name} == {"d0", "d1"}
 
 
-def test_orphan_rollback_when_relaunch_fails(runtime_dir, monkeypatch):
-    inv = _inventory(driver="unvme")  # both drives orphan-bound before this apply
+@pytest.mark.parametrize("sibling_driver", ["nvme", None])
+@pytest.mark.parametrize("launch_ok", [True, False])
+def test_self_heal_leaves_a_running_siblings_drive_alone(runtime_dir, monkeypatch, sibling_driver, launch_ok):
+    # d1 runs (NOOP): its drive is neither bound nor released, whatever the inventory shows.
+    inv = _inventory(driver="unvme")
+    cfg = _config()
+    desired = apply_mod.build_registry_domains(cfg, inv)
+    registry_mod.write_registry(registry_mod.reconcile_add_config(Registry(), cfg.name, desired))
+    inv.drives[0].driver = "nvme"  # d0's drive fell back to nvme and its server died
+    inv.drives[1].driver = sibling_driver
+    monkeypatch.setattr(reconcile_mod, "_domain_alive", lambda rd: rd.name == "d1")
+    bind_calls: list = []
+    monkeypatch.setattr(binding, "bind_drives", lambda p, dry_run=False: bind_calls.append(list(p)) or _fake_bind_ok(p))
+    unbind_calls: list = []
+    monkeypatch.setattr(binding, "unbind_drives", _recording_unbind(unbind_calls))
+    launch_calls: list = []
+    launch = _recording_launch(launch_calls) if launch_ok else (lambda *a, **k: LaunchResult(returncode=1))
+    monkeypatch.setattr(launcher, "launch_domain", launch)
+
+    res = apply_mod.apply_config(cfg, inv, dry_run=False)
+
+    assert res.ok is launch_ok, res.errors
+    assert bind_calls == [["0000:83:00.0"]]
+    assert unbind_calls == ([] if launch_ok else [["0000:83:00.0"]])
+
+
+def test_adopted_drives_are_not_released_on_rollback(runtime_dir, monkeypatch):
+    inv = _inventory(driver="unvme")  # both drives unmanaged-bound before this apply
     cfg = _config()
 
     monkeypatch.setattr(reconcile_mod, "_device_in_use", lambda dev: False)
@@ -320,11 +530,113 @@ def test_orphan_rollback_when_relaunch_fails(runtime_dir, monkeypatch):
 
     assert not res.ok
     assert stop_calls == [(cfg.name, "d0")]
-    # unbind called twice: once to reclaim the orphans, once to roll back our bind.
-    assert unbind_calls == [
-        ["0000:83:00.0", "0000:84:00.0"],   # reclaim
-        ["0000:83:00.0", "0000:84:00.0"],   # rollback of the rebind
-    ]
+    # Rollback undoes only what THIS apply did: it bound nothing (both drives were
+    # adopted), so it releases nothing and the drives stay as they were found.
+    assert unbind_calls == []
+
+
+def _unvme_sysfs(monkeypatch, nodes):
+    """Fake /sys/class/unvme: unvmeN -> its identity (None when unreadable)."""
+    monkeypatch.setattr(apply_mod, "_recover_unvme_mapping", _RECOVER_UNVME_MAPPING)
+    monkeypatch.setattr(apply_mod.identity_mod, "list_unvme_sysfs_names", lambda: sorted(nodes))
+    monkeypatch.setattr(apply_mod.identity_mod, "read_unvme_sysfs_identity", nodes.get)
+
+
+def test_adopted_drive_without_a_node_fails_before_mps_and_launch(runtime_dir, monkeypatch):
+    # d0's drive is bound by this apply; d1's is adopted, but its sysfs identity
+    # cannot be read, so it has no /dev/unvmeN. Launching d1 would drop the drive.
+    inv = _inventory()
+    inv.drives[1].driver = "unvme"
+    cfg = _config(mps_enabled=True)
+    _unvme_sysfs(monkeypatch, {"unvme1": None})
+
+    monkeypatch.setattr(reconcile_mod, "_device_in_use", lambda dev: False)
+    _stub_mps(monkeypatch, was_running=False, stop_calls=[])
+    monkeypatch.setattr(mps, "start", lambda **kw: pytest.fail("MPS must not start"))
+    monkeypatch.setattr(binding, "bind_drives", _fake_bind_ok)
+    unbind_calls: list = []
+    monkeypatch.setattr(binding, "unbind_drives", _recording_unbind(unbind_calls))
+    launch_calls: list = []
+    monkeypatch.setattr(launcher, "launch_domain", _recording_launch(launch_calls))
+
+    res = apply_mod.apply_config(cfg, inv, dry_run=False)
+
+    assert not res.ok
+    assert any("/dev/unvme node of drive(s) 0000:84:00.0 " in e for e in res.errors), res.errors
+    assert launch_calls == []
+    assert unbind_calls == [["0000:83:00.0"]]  # only the drive this apply bound
+
+
+def test_adopted_drives_with_duplicate_serials_launch_with_their_own_nodes(runtime_dir, monkeypatch):
+    # Both drives report the same serial: each node is matched by its PCI address.
+    inv = _inventory(driver="unvme")
+    for d in inv.drives:
+        d.serial = "S000"
+    cfg = _config()
+    for dom in cfg.domains:
+        dom.drives[0].serial = ""  # selected by PCI
+    _unvme_sysfs(
+        monkeypatch,
+        {
+            "unvme0": {"serial": "S000", "pci_bdf": "0000:83:00.0"},
+            "unvme1": {"serial": "S000", "pci_bdf": "0000:84:00.0"},
+        },
+    )
+
+    monkeypatch.setattr(reconcile_mod, "_device_in_use", lambda dev: False)
+    launch_calls: list = []
+    monkeypatch.setattr(launcher, "launch_domain", _recording_launch(launch_calls))
+
+    res = apply_mod.apply_config(cfg, inv, dry_run=False)
+
+    assert res.ok, res.errors
+    assert [kw["unvme_devices"] for _, kw in launch_calls] == [["/dev/unvme0"], ["/dev/unvme1"]]
+
+
+def test_a_drive_missing_from_the_inventory_cannot_take_an_adopted_drives_node(runtime_dir, monkeypatch):
+    # The inventory missed 0000:84:00.0, whose node has the same serial: only the
+    # node at the selected address is launched.
+    inv = _inventory(driver="unvme")
+    inv.drives = inv.drives[:1]
+    inv.drives[0].serial = "S000"
+    cfg = _config()
+    cfg.domains = cfg.domains[:1]
+    cfg.domains[0].drives[0].serial = ""  # selected by PCI
+    _unvme_sysfs(
+        monkeypatch,
+        {
+            "unvme0": {"serial": "S000", "pci_bdf": "0000:83:00.0"},
+            "unvme1": {"serial": "S000", "pci_bdf": "0000:84:00.0"},
+        },
+    )
+    monkeypatch.setattr(reconcile_mod, "_device_in_use", lambda dev: False)
+    launch_calls: list = []
+    monkeypatch.setattr(launcher, "launch_domain", _recording_launch(launch_calls))
+
+    res = apply_mod.apply_config(cfg, inv, dry_run=False)
+
+    assert res.ok, res.errors
+    assert [kw["unvme_devices"] for _, kw in launch_calls] == [["/dev/unvme0"]]
+
+
+def test_an_unreadable_identity_never_hands_an_adopted_drive_another_node(runtime_dir, monkeypatch):
+    # 0000:83:00.0's identity cannot be read: a same-serial node without an address is not used instead.
+    inv = _inventory(driver="unvme")
+    inv.drives = inv.drives[:1]
+    inv.drives[0].serial = "S000"
+    cfg = _config()
+    cfg.domains = cfg.domains[:1]
+    cfg.domains[0].drives[0].serial = ""  # selected by PCI
+    _unvme_sysfs(monkeypatch, {"unvme0": None, "unvme1": {"serial": "S000"}})
+    monkeypatch.setattr(reconcile_mod, "_device_in_use", lambda dev: False)
+    launch_calls: list = []
+    monkeypatch.setattr(launcher, "launch_domain", _recording_launch(launch_calls))
+
+    res = apply_mod.apply_config(cfg, inv, dry_run=False)
+
+    assert not res.ok
+    assert any("/dev/unvme node of drive(s) 0000:83:00.0" in e for e in res.errors), res.errors
+    assert launch_calls == []
 
 
 def test_partial_bind_is_rejected_before_launch(runtime_dir, monkeypatch):
@@ -345,8 +657,8 @@ def test_partial_bind_is_rejected_before_launch(runtime_dir, monkeypatch):
 
     assert not res.ok
     assert any("binding incomplete" in e and "0000:84:00.0" in e for e in res.errors)
-    assert launch_calls == []                       # never launched a partial domain
-    assert unbind_calls == [["0000:83:00.0"]]       # rolled back the one that bound
+    assert launch_calls == []  # never launched a partial domain
+    assert unbind_calls == [["0000:83:00.0"]]  # rolled back the one that bound
 
 
 def test_all_binds_failed_is_rejected(runtime_dir, monkeypatch):
@@ -366,8 +678,8 @@ def test_all_binds_failed_is_rejected(runtime_dir, monkeypatch):
 
     assert not res.ok
     assert any("binding incomplete" in e for e in res.errors)
-    assert launch_calls == []        # never launched
-    assert unbind_calls == []        # nothing bound -> nothing to roll back
+    assert launch_calls == []  # never launched
+    assert unbind_calls == []  # nothing bound -> nothing to roll back
 
 
 def test_apply_holds_host_lock_but_dry_run_does_not(runtime_dir, monkeypatch):
@@ -463,8 +775,8 @@ def test_rollback_leaves_mps_alone_when_a_domain_could_not_be_stopped(runtime_di
 
     assert not res.ok
     assert any("rollback halted" in e for e in res.errors)
-    assert mps_stops == []      # daemon left up for the still-running domain
-    assert unbind_calls == []   # drives left bound under the live process
+    assert mps_stops == []  # daemon left up for the still-running domain
+    assert unbind_calls == []  # drives left bound under the live process
 
 
 def test_rollback_leaves_mps_running_when_already_up(runtime_dir, monkeypatch):
@@ -530,14 +842,18 @@ def test_residual_publish_preserves_untouched_sibling_domain(runtime_dir, monkey
     # Config already active with BOTH domains recorded, and a group map.
     desired = apply_mod.build_registry_domains(cfg, inv)
     seeded = registry_mod.reconcile_add_config(
-        Registry(), cfg.name, desired,
-        domain_groups={"all": ["d0", "d1"]}, mps_enabled=False,
+        Registry(),
+        cfg.name,
+        desired,
+        domain_groups={"all": ["d0", "d1"]},
+        mps_enabled=False,
     )
     registry_mod.write_registry(seeded)
     cfg.domain_groups = {"all": ["d0", "d1"]}
 
-    # d1 is healthy (NOOP, untouched); d0's process died -> SELF_HEAL.
-    monkeypatch.setattr(reconcile_mod, "_domain_alive", lambda rd: rd.name == "d1")
+    # d1 is healthy (NOOP, untouched); d0's process died -> SELF_HEAL. The
+    # relaunched d0 (it has a pid) runs.
+    monkeypatch.setattr(reconcile_mod, "_domain_alive", lambda rd: rd.name == "d1" or bool(rd.pid))
     monkeypatch.setattr(binding, "bind_drives", _fake_bind_ok)
     monkeypatch.setattr(binding, "unbind_drives", _recording_unbind([]))
     monkeypatch.setattr(launcher, "launch_domain", _fake_launch_all_ok)

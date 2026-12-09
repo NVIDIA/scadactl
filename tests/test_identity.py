@@ -38,9 +38,7 @@ def test_resolve_drive(inventory):
 
 
 def test_resolve_drive_rejects_empty_token_when_lender_drive_has_no_linux_device():
-    inv = Inventory(drives=[Drive(
-        alias="nvme0", linux_device=None, serial=None, pci_bus_id="0000:3c:00.0"
-    )])
+    inv = Inventory(drives=[Drive(alias="nvme0", linux_device=None, serial=None, pci_bus_id="0000:3c:00.0")])
 
     assert identity.resolve_drive(inv, "") is None
 
@@ -77,6 +75,26 @@ def test_unvme_sysfs_correlation(tmp_path, monkeypatch, inventory):
 
     mapping, warnings = identity.correlate_unvme_devices(inventory)
     assert mapping["/dev/unvme0"].serial == "S444"
+
+
+def test_unvme_correlation_matches_by_address_only(monkeypatch, inventory):
+    # Only a device's published address maps it to a drive; serials can repeat.
+    inventory.drives[0].serial = inventory.drives[1].serial = "S000"
+    ident = {
+        "unvme0": {"serial": "S000", "pci_bdf": "0000:83:00.0"},
+        "unvme1": {"serial": "S000", "pci_bdf": "0000:84:00.0"},
+        "unvme2": {"serial": "S000", "pci_bdf": "0000:99:00.0"},  # not in the inventory
+        "unvme3": {"serial": "S333"},  # address unreadable, even with a unique serial
+    }
+    monkeypatch.setattr(identity, "list_unvme_sysfs_names", lambda: sorted(ident))
+    monkeypatch.setattr(identity, "read_unvme_sysfs_identity", ident.get)
+
+    mapping, warnings = identity.correlate_unvme_devices(inventory)
+    assert {dev: d.pci_bus_id for dev, d in mapping.items()} == {
+        "/dev/unvme0": "0000:83:00.0",
+        "/dev/unvme1": "0000:84:00.0",
+    }
+    assert len(warnings) == 2
 
 
 def test_unvme_correlation_absent(tmp_path, monkeypatch, inventory):
@@ -123,6 +141,4 @@ def test_multi_namespace_controller_is_reported():
         Drive(alias="", linux_device="/dev/nvme6n1", serial="S2", pci_bus_id="0000:2a:00.0"),
     ]
     # the single-namespace controller is absent from the result
-    assert identity.multi_namespace_drives(drives) == {
-        "0000:01:00.0": ["/dev/nvme0n1", "/dev/nvme0n2"]
-    }
+    assert identity.multi_namespace_drives(drives) == {"0000:01:00.0": ["/dev/nvme0n1", "/dev/nvme0n2"]}
